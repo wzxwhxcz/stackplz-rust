@@ -215,20 +215,26 @@ impl SyscallPointTable {
                 file.base.config_type
             );
         }
-        if file.points.is_empty() {
-            bail!("syscall point table is empty");
-        }
-
         let mut points = Vec::with_capacity(file.points.len());
         let mut by_nr = HashMap::with_capacity(file.points.len());
         let mut by_name = HashMap::with_capacity(file.points.len());
+        // R28-E1/E2: Go accepts empty point files and same-file duplicate
+        // nr/name at load time; only *selecting* a duplicate nr fails (see
+        // syscall_select::select). Same first-wins per key as
+        // `merge_first_wins`.
         for config in &file.points {
             let point = SyscallPoint::from_config(config)?;
-            if by_nr.insert(point.nr, points.len()).is_some() {
-                bail!("duplicate syscall nr {} in point table", point.nr);
+            let nr_taken = by_nr.contains_key(&point.nr);
+            let name_taken = by_name.contains_key(&point.name);
+            if nr_taken && name_taken {
+                continue;
             }
-            if by_name.insert(point.name.clone(), points.len()).is_some() {
-                bail!("duplicate syscall name {:?} in point table", point.name);
+            let index = points.len();
+            if !nr_taken {
+                by_nr.insert(point.nr, index);
+            }
+            if !name_taken {
+                by_name.insert(point.name.clone(), index);
             }
             points.push(point);
         }
@@ -777,5 +783,50 @@ mod tests {
         assert_eq!(base.len(), 1);
         assert_eq!(base.by_nr(63).map(|p| p.name.as_str()), Some("read"));
         assert_eq!(base.by_name("read").map(|p| p.nr), Some(63));
+    }
+
+    /// R28-E1: an empty-points file must load and not poison a valid file in
+    /// the same multi-file config (Go accepts the combo; an all-empty result is
+    /// handled downstream by `NothingToHook`).
+    #[test]
+    fn empty_points_file_does_not_poison_valid_file() {
+        let empty = SyscallPointTable::from_json_str(r#"{"type":"syscall","points":[]}"#).unwrap();
+        assert!(empty.is_empty());
+        let valid = SyscallPointTable::from_json_str(
+            r#"{"type":"syscall","points":[{"nr":63,"name":"read"}]}"#,
+        )
+        .unwrap();
+        let mut merged = empty;
+        merged.merge_first_wins(&valid);
+        assert_eq!(merged.len(), 1);
+    }
+
+    /// R28-E2: same-file duplicate name loads fine and name lookup returns the
+    /// first match (Go `GetSyscallPointByName` first-match scan).
+    #[test]
+    fn duplicate_name_within_file_loads_and_name_lookup_returns_first() {
+        let t = SyscallPointTable::from_json_str(
+            r#"{"type":"syscall","points":[{"nr":63,"name":"read"},{"nr":64,"name":"read"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.by_name("read").map(|p| p.nr), Some(63));
+    }
+
+    /// R28-E2: same-file duplicate nr loads fine (first wins); only selecting
+    /// the duplicate nr errors, like Go's `Parse_Syscall` panic. A single
+    /// selection of either alias is fine.
+    #[test]
+    fn duplicate_nr_within_file_loads_and_errors_only_when_selected() {
+        let mut t = SyscallPointTable::from_json_str(
+            r#"{"type":"syscall","points":[{"nr":63,"name":"read"},{"nr":63,"name":"read_alias"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.by_nr(63).map(|p| p.name.as_str()), Some("read"));
+        assert!(crate::config::syscall_select::select(&mut t, "read,read_alias", "").is_err());
+        assert!(crate::config::syscall_select::select(&mut t, "read", "").is_ok());
+        assert!(crate::config::syscall_select::select(&mut t, "read_alias", "").is_ok());
+        assert!(crate::config::syscall_select::select(&mut t, "read_alias,read", "").is_err());
     }
 }

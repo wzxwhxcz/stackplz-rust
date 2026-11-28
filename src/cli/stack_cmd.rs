@@ -39,16 +39,15 @@ pub fn has_uprobe_config(global: &GlobalConfig) -> Result<bool> {
         let value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse {path} as JSON"))?;
         // Round 11 / O1: recognize both config shapes — dev (`type` =
-        // "uprobe") and master (`libs`). A bare `type` = "syscall" file is
-        // not an uprobe source (its `points` key belongs to the syscall
-        // table).
-        if value.get("type").and_then(|t| t.as_str()) == Some("uprobe")
-            || value.get("libs").is_some()
-        {
+        // "uprobe") and master (`libs`). Dispatch on `type` first: a file
+        // carrying both `type` and a master-era `libs` key follows its `type`
+        // (R27-S1X).
+        let type_name = value.get("type").and_then(|t| t.as_str());
+        if type_name == Some("uprobe") || (type_name.is_none() && value.get("libs").is_some()) {
             return Ok(true);
         }
         // A bare `type: syscall` file belongs to the syscall module.
-        if value.get("type").and_then(|t| t.as_str()) == Some("syscall") {
+        if type_name == Some("syscall") {
             continue;
         }
         // Anything else is an unknown type: fail loudly (Go LoadConfig default
@@ -275,11 +274,15 @@ fn build_probes(
         let value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse {path} as JSON"))?;
 
-        if value.get("type").and_then(|v| v.as_str()) == Some("syscall") {
+        let type_name = value.get("type").and_then(|v| v.as_str());
+        if type_name == Some("syscall") {
             continue;
         }
 
-        if value.get("libs").is_some() {
+        // Master-era `libs` files carry no `type`; a dev file that also carries
+        // a `libs` key must take the strict uprobe path below, not this one
+        // (R27-S1X).
+        if type_name.is_none() && value.get("libs").is_some() {
             let mut hook_cfg: HookConfig = serde_json::from_str(&text)?;
             hook_cfg
                 .library_dirs
@@ -350,7 +353,16 @@ fn build_probes(
         }
 
         // Everything else must be a dev uprobe file; strict deserialization
-        // validates the shape, then we require type == "uprobe".
+        // validates the shape, then we require type == "uprobe". Drop a
+        // master-era `libs` key first — an explicit `type` wins over it
+        // (R27-S1X), and strict `UprobeFileConfig` would reject the key.
+        let text = if value.get("libs").is_some() {
+            let mut v = value.clone();
+            v.as_object_mut().unwrap().remove("libs");
+            serde_json::to_string(&v)?
+        } else {
+            text
+        };
         let cfg: UprobeFileConfig = serde_json::from_str(&text)?;
         if cfg.base.config_type != "uprobe" {
             bail!(
@@ -776,6 +788,48 @@ mod tests {
         .unwrap();
         assert!(has_uprobe_config(&global_with_configs(vec![p.clone()])).unwrap());
         std::fs::remove_file(&p).unwrap();
+    }
+
+    /// R27-S1X: a syscall file that also carries a master-era `libs` key
+    /// is not a uprobe source (type-first dispatch — the `libs` pre-filter
+    /// used to report a phantom uprobe selection).
+    #[test]
+    fn has_uprobe_config_syscall_with_libs_is_false() {
+        let p = temp_cfg_path("syscall-libs");
+        std::fs::write(
+            &p,
+            r#"{"type":"syscall","libs":[],"points":[{"nr":9999,"name":"custom_call"}]}"#,
+        )
+        .unwrap();
+        assert!(!has_uprobe_config(&global_with_configs(vec![p.clone()])).unwrap());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// R27-S1X: a dev uprobe file that also carries a master-era `libs`
+    /// key must still build its points (type-first dispatch — the `libs`
+    /// branch used to take the master HookConfig path, where empty `libs`
+    /// produced zero probes and bailed).
+    #[test]
+    fn build_probes_uprobe_with_libs_produces_probes() {
+        crate::argtype::init_argtypes();
+        let dir = std::env::temp_dir().join(format!("stackplz-dev-libs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("libnative-lib.so"), b"").unwrap();
+        let cfg = temp_cfg_path("dev-libs");
+        std::fs::write(
+            &cfg,
+            r#"{"type":"uprobe","libs":[],"library":"libnative-lib.so","points":[{"name":"open","params":[]}]}"#,
+        )
+        .unwrap();
+        let target = TargetConfig {
+            library_dirs: vec![dir.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        let probes = build_probes(&global_with_configs(vec![cfg.clone()]), &target, None).unwrap();
+        assert_eq!(probes.len(), 1, "one probe per dev point");
+        assert!(probes[0].1.iter().any(|p| p.symbol == "open"));
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Round 11 / O1: the shipped `config.json` shape (master-era `libs`,

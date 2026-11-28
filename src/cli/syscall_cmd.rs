@@ -34,19 +34,27 @@ pub fn load_point_table(global: &GlobalConfig) -> Result<SyscallPointTable> {
     for path in &global.config_files {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {path}"))?;
-        // Only `type: syscall` files are point tables; uprobe files are handled
-        // by the stack module.
         let value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse {path} as JSON"))?;
         // Only `type: syscall` files are point tables; uprobe/master files belong
         // to the stack module. Any other shape is an unknown type and must error
         // (Go `LoadConfig` default arm), not silently fall back to the embedded
-        // table.
-        if value.get("type").and_then(|v| v.as_str()) == Some("uprobe")
-            || value.get("libs").is_some()
-        {
+        // table. Dispatch on `type` first: a file carrying both `type` and a
+        // master-era `libs` key follows its `type`, not the `libs` pre-filter
+        // (R27-S1X).
+        let type_name = value.get("type").and_then(|v| v.as_str());
+        if type_name == Some("uprobe") || (type_name.is_none() && value.get("libs").is_some()) {
             continue;
         }
+        // Strict `SyscallFileConfig` rejects unknown keys, so drop the `libs`
+        // key from a syscall file that carries one (Go ignores it).
+        let text = if type_name == Some("syscall") && value.get("libs").is_some() {
+            let mut v = value.clone();
+            v.as_object_mut().unwrap().remove("libs");
+            serde_json::to_string(&v)?
+        } else {
+            text
+        };
         let table = SyscallPointTable::from_json_str(&text)
             .with_context(|| format!("failed to load syscall table {path}"))?;
         match &mut merged {
@@ -361,6 +369,28 @@ mod tests {
             "embedded table fallback: {} points",
             table.len()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R27-S1X: a syscall file that also carries a master-era `libs` key
+    /// must still load its points (type-first dispatch — the `libs`
+    /// pre-filter used to skip it, silently falling back to the embedded
+    /// 306-point table).
+    #[test]
+    fn syscall_file_with_libs_still_loads_points() {
+        let dir = std::env::temp_dir().join("stackplz_syscall_libs_type_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("with_libs.json");
+        std::fs::write(
+            &path,
+            r#"{"type":"syscall","libs":[],"points":[{"nr":9999,"name":"custom_call"}]}"#,
+        )
+        .unwrap();
+        let mut global = global();
+        global.config_files = vec![path.to_string_lossy().into_owned()];
+        let table = load_point_table(&global).unwrap();
+        assert_eq!(table.len(), 1);
+        assert!(table.by_name("custom_call").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

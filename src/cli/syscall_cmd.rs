@@ -38,14 +38,20 @@ pub fn load_point_table(global: &GlobalConfig) -> Result<SyscallPointTable> {
         // by the stack module.
         let value: serde_json::Value = serde_json::from_str(&text)
             .with_context(|| format!("failed to parse {path} as JSON"))?;
-        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "syscall" {
-            let table = SyscallPointTable::from_json_str(&text)
-                .with_context(|| format!("failed to load syscall table {path}"))?;
-            match &mut merged {
-                Some(m) => m.merge_first_wins(&table),
-                None => merged = Some(table),
-            }
+        // Only `type: syscall` files are point tables; uprobe/master files belong
+        // to the stack module. Any other shape is an unknown type and must error
+        // (Go `LoadConfig` default arm), not silently fall back to the embedded
+        // table.
+        if value.get("type").and_then(|v| v.as_str()) == Some("uprobe")
+            || value.get("libs").is_some()
+        {
+            continue;
+        }
+        let table = SyscallPointTable::from_json_str(&text)
+            .with_context(|| format!("failed to load syscall table {path}"))?;
+        match &mut merged {
+            Some(m) => m.merge_first_wins(&table),
+            None => merged = Some(table),
         }
     }
 
@@ -277,6 +283,85 @@ mod tests {
         let mut global = global();
         global.config_files = vec!["/nonexistent/syscall.json".to_string()];
         assert!(load_point_table(&global).is_err());
+    }
+
+    /// R26-S1: a typo in `type` must error via `SyscallPointTable::from_json_str`
+    /// (Go `LoadConfig` default arm), not silently fall back to the embedded table.
+    #[test]
+    fn unknown_type_typo_errors() {
+        let dir = std::env::temp_dir().join("stackplz_syscall_unknown_type_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("typo.json");
+        std::fs::write(
+            &path,
+            r#"{"type":"syscal","points":[{"nr":999,"name":"custom_call"}]}"#,
+        )
+        .unwrap();
+        let mut global = global();
+        global.config_files = vec![path.to_string_lossy().into_owned()];
+        let err = load_point_table(&global).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected syscall config type"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R26-S1: a file with no `type` and no `libs` must error (missing `type`)
+    /// instead of silently skipping.
+    #[test]
+    fn missing_type_without_libs_errors() {
+        let dir = std::env::temp_dir().join("stackplz_syscall_missing_type_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("missing.json");
+        std::fs::write(&path, r#"{"points":[{"nr":999,"name":"custom_call"}]}"#).unwrap();
+        let mut global = global();
+        global.config_files = vec![path.to_string_lossy().into_owned()];
+        let err = load_point_table(&global).unwrap_err();
+        assert!(format!("{err:#}").contains("type"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R26-S1: uprobe files still belong to the stack module and must be
+    /// skipped by the syscall loader (embedded table fallback).
+    #[test]
+    fn uprobe_file_still_skipped_by_syscall_loader() {
+        let dir = std::env::temp_dir().join("stackplz_syscall_uprobe_skip_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uprobe.json");
+        std::fs::write(
+            &path,
+            r#"{"type":"uprobe","library":"libc.so","points":[]}"#,
+        )
+        .unwrap();
+        let mut global = global();
+        global.config_files = vec![path.to_string_lossy().into_owned()];
+        let table = load_point_table(&global).unwrap();
+        assert!(
+            table.len() > 250,
+            "embedded table fallback: {} points",
+            table.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R26-S1: master-era `libs` files still belong to the stack module and
+    /// must be skipped by the syscall loader (embedded table fallback).
+    #[test]
+    fn libs_file_still_skipped_by_syscall_loader() {
+        let dir = std::env::temp_dir().join("stackplz_syscall_libs_skip_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("libs.json");
+        std::fs::write(&path, r#"{"library_dirs":[], "libs":[]}"#).unwrap();
+        let mut global = global();
+        global.config_files = vec![path.to_string_lossy().into_owned()];
+        let table = load_point_table(&global).unwrap();
+        assert!(
+            table.len() > 250,
+            "embedded table fallback: {} points",
+            table.len()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The filter lists and kill signals must reach the module config

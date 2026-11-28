@@ -23,6 +23,8 @@ use crate::module::{StackProbeModule, MODULE_NAME_STACK};
 use crate::util::find_lib;
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -45,6 +47,16 @@ pub fn has_uprobe_config(global: &GlobalConfig) -> Result<bool> {
         {
             return Ok(true);
         }
+        // A bare `type: syscall` file belongs to the syscall module.
+        if value.get("type").and_then(|t| t.as_str()) == Some("syscall") {
+            continue;
+        }
+        // Anything else is an unknown type: fail loudly (Go LoadConfig default
+        // arm) instead of silently choosing the syscall module.
+        bail!(
+            "unrecognized config type in {path}: {:?}",
+            value.get("type")
+        );
     }
     Ok(false)
 }
@@ -337,38 +349,40 @@ fn build_probes(
             continue;
         }
 
-        if value.get("type").and_then(|v| v.as_str()) == Some("uprobe")
-            && value.get("points").is_some()
-        {
-            let cfg: UprobeFileConfig = serde_json::from_str(&text)?;
-            let library = find_lib(&cfg.library, &target.library_dirs)?;
-            for (index, point) in cfg.points.iter().enumerate() {
-                let ua = dev_point_to_uprobe_args(&library, index, point)?;
-                // R12-2: a two-segment `symbol+offset` point carries its own
-                // attach attributes, so its probe is a library-level carrier
-                // like `-w` — `ProbeConfig::check` requires exactly one of
-                // symbol/offset and must not see the pair.
-                let two_segment = point.name.contains('+');
-                let mut probe = ProbeConfig {
-                    sconfig: sconfig.clone(),
-                    lib_name: String::new(),
-                    library: library.clone(),
-                    symbol: if two_segment {
-                        String::new()
-                    } else {
-                        ua.symbol.clone()
-                    },
-                    offset: if two_segment { 0 } else { ua.offset },
-                };
-                if !two_segment {
-                    probe.check()?;
-                }
-                probes.push((probe, vec![ua]));
-            }
-            continue;
+        // Everything else must be a dev uprobe file; strict deserialization
+        // validates the shape, then we require type == "uprobe".
+        let cfg: UprobeFileConfig = serde_json::from_str(&text)?;
+        if cfg.base.config_type != "uprobe" {
+            bail!(
+                "unexpected config type {:?} (expected \"uprobe\")",
+                cfg.base.config_type
+            );
         }
-
-        bail!("unrecognized config shape: {path}");
+        let library = find_lib(&cfg.library, &target.library_dirs)?;
+        for (index, point) in cfg.points.iter().enumerate() {
+            let ua = dev_point_to_uprobe_args(&library, index, point)?;
+            // R12-2: a two-segment `symbol+offset` point carries its own
+            // attach attributes, so its probe is a library-level carrier
+            // like `-w` — `ProbeConfig::check` requires exactly one of
+            // symbol/offset and must not see the pair.
+            let two_segment = point.name.contains('+');
+            let mut probe = ProbeConfig {
+                sconfig: sconfig.clone(),
+                lib_name: String::new(),
+                library: library.clone(),
+                symbol: if two_segment {
+                    String::new()
+                } else {
+                    ua.symbol.clone()
+                },
+                offset: if two_segment { 0 } else { ua.offset },
+            };
+            if !two_segment {
+                probe.check()?;
+            }
+            probes.push((probe, vec![ua]));
+        }
+        continue;
     }
 
     if probes.is_empty() {
@@ -385,6 +399,12 @@ fn build_probes(
 /// its wait loop's pre-check; Ctrl-C (the only writer of INTERRUPTED) keeps
 /// meaning "user interrupt → Ok".
 static PROBE_ABORT: AtomicBool = AtomicBool::new(false);
+
+/// R26-E2P test hook: number of queued errors the interrupt arm has
+/// reported on stderr (libtest capture hides eprintln, so a counter is
+/// the only observable — same rationale as mod.rs R25-E2).
+#[cfg(test)]
+static INTERRUPT_DRAIN_REPORTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a sibling probe errored and asked the others to stop.
 pub(crate) fn probe_abort_requested() -> bool {
@@ -505,7 +525,10 @@ where
             }
             // R25-E2: completions queued before the interrupt were silently
             // dropped with the channel; report them (diagnostic only).
-            for err in drain_peer_errors(&rx) {
+            let errs = drain_peer_errors(&rx);
+            #[cfg(test)]
+            INTERRUPT_DRAIN_REPORTED.fetch_add(errs.len() as u64, Ordering::SeqCst);
+            for err in errs {
                 eprintln!("{err}");
             }
             return Ok(());
@@ -705,6 +728,20 @@ mod tests {
         let p = temp_cfg_path("syscall");
         std::fs::write(&p, r#"{"type":"syscall"}"#).unwrap();
         assert!(!has_uprobe_config(&global_with_configs(vec![p.clone()])).unwrap());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// R26-S1: a typo in `type` must error (Go LoadConfig default arm)
+    /// instead of silently returning false.
+    #[test]
+    fn has_uprobe_config_unknown_type_errors() {
+        let p = temp_cfg_path("unknown-type");
+        std::fs::write(&p, r#"{"type":"uprob"}"#).unwrap();
+        let err = has_uprobe_config(&global_with_configs(vec![p.clone()])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unrecognized config type"),
+            "{err:#}"
+        );
         std::fs::remove_file(&p).unwrap();
     }
 
@@ -944,7 +981,9 @@ mod tests {
     }
 
     /// Round 11 / O1: a `-c` file that is neither shape (no `points`, no
-    /// `libs`) must fail loudly instead of being silently skipped.
+    /// `libs`) must fail loudly instead of being silently skipped. R26-S1
+    /// routes such files through strict `UprobeFileConfig` deserialization,
+    /// so a dev-shaped file whose library cannot be resolved fails here.
     #[test]
     fn build_probes_unrecognized_shape_errors() {
         let cfg = temp_cfg_path("shape");
@@ -955,8 +994,28 @@ mod tests {
             None,
         )
         .unwrap_err();
+        assert!(format!("{err:#}").contains("library not found"), "{err:#}");
+        std::fs::remove_file(&cfg).unwrap();
+    }
+
+    /// R26-S1: an unknown config type must error via the decoded type
+    /// validation, not silently skip.
+    #[test]
+    fn build_probes_unknown_type_errors() {
+        let cfg = temp_cfg_path("unknown-type");
+        std::fs::write(
+            &cfg,
+            r#"{"type": "uprob", "library": "libc.so", "points": []}"#,
+        )
+        .unwrap();
+        let err = build_probes(
+            &global_with_configs(vec![cfg.clone()]),
+            &TargetConfig::default(),
+            None,
+        )
+        .unwrap_err();
         assert!(
-            format!("{err:#}").contains("unrecognized config shape"),
+            format!("{err:#}").contains("unexpected config type"),
             "{err:#}"
         );
         std::fs::remove_file(&cfg).unwrap();
@@ -1355,6 +1414,37 @@ mod tests {
             })];
         let result = run_jobs_concurrently(jobs, || true);
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// R26-E2P: the interrupt arm must drain queued peer errors; the counter
+    /// is the only observable (eprintln is hidden by libtest capture).
+    /// Removing the drain loop leaves the counter at 0, failing this test
+    /// (negative control built in by asserting the delta).
+    #[test]
+    fn run_jobs_concurrently_interrupt_drains_queued_errors() {
+        let _guard = RUN_JOBS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let jobs: Vec<Box<dyn FnOnce() -> Result<()> + Send>> = vec![
+            Box::new(move || -> Result<()> { Err(anyhow!("boom")) }),
+            Box::new(move || -> Result<()> {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                done_flag.store(true, Ordering::Relaxed);
+                Ok(())
+            }),
+        ];
+        let before = INTERRUPT_DRAIN_REPORTED.load(Ordering::SeqCst);
+        let result = run_jobs_concurrently(jobs, || true);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            done.load(Ordering::Relaxed),
+            "slow job finished before return"
+        );
+        assert_eq!(
+            INTERRUPT_DRAIN_REPORTED.load(Ordering::SeqCst) - before,
+            1,
+            "interrupt arm must report the one queued error"
+        );
     }
 
     // ---- Round 12 / R11-8: probe point renumbering ----

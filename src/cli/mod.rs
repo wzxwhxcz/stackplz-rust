@@ -30,9 +30,9 @@ pub mod syscall_cmd;
 use crate::config::{GlobalConfig, TargetConfig};
 use args::Cli;
 use clap::Parser;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 /// Exit codes. Upstream dev has two failure classes:

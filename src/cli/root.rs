@@ -294,12 +294,23 @@ fn push_unique(list: &mut Vec<String>, value: &str) {
     }
 }
 
-/// Run a command and capture stdout.
+/// Run a command and capture stdout; non-zero exit statuses become errors
+/// carrying the (truncated) stderr.
 fn run_capture(program: &str, args: &[&str]) -> Result<String> {
     let output = std::process::Command::new(program)
         .args(args)
         .output()
         .map_err(|e| anyhow!("run {} failed: {}", program, e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr: String = stderr.chars().take(200).collect();
+        return Err(anyhow!(
+            "run {} failed with {}: {}",
+            program,
+            output.status,
+            stderr
+        ));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -381,5 +392,22 @@ mod tests {
         };
         let err = ResolvedFilters::from_globals(&global).unwrap_err();
         assert!(err.to_string().contains("max len is 16"), "{err}");
+    }
+
+    /// R31-P3: non-zero exit status is an error carrying the stderr.
+    #[test]
+    fn run_capture_propagates_nonzero_exit_status() {
+        assert!(run_capture("false", &[]).is_err());
+
+        let err = run_capture("sh", &["-c", "echo out; echo err >&2; exit 3"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("err"), "{msg}");
+        assert!(!msg.contains("out"), "{msg}");
+    }
+
+    /// R31-P3: success path keeps returning stdout.
+    #[test]
+    fn run_capture_success_returns_stdout() {
+        assert_eq!(run_capture("echo", &["hi"]).unwrap().trim(), "hi");
     }
 }

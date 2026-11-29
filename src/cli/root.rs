@@ -169,6 +169,17 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
     if target.pid == 0 {
         if let Some(pid) = filters.pid_whitelist.first() {
             target.pid = u64::from(*pid);
+            // Go resolves the first pid to its package — `FindUidByPid` via
+            // `ps -o uid= -p <pid>` (`helper.go:126-150`) →
+            // `FindPackageByUid` → `addLibPath` — so the app's apk/lib dirs
+            // enter library_dirs. Only the first pid is resolved:
+            // `TargetConfig.pid` is a single u64, while the eBPF-side filter
+            // still sees all pids.
+            let ps_output = run_capture("ps", &["-o", "uid=", "-p", &pid.to_string()])?;
+            let uid = parse_ps_uid(&ps_output)?;
+            let package =
+                package_by_uid(uid).map_err(|e| anyhow!("can not find pkg_uid={}: {}", uid, e))?;
+            add_lib_paths(global, target, &package)?;
         }
     }
     if target.uid == 0 {
@@ -251,6 +262,13 @@ fn package_by_uid(uid: u32) -> Result<String> {
 fn first_package_name(output: &str) -> Option<String> {
     let (_, name) = output.lines().next()?.split_once(':')?;
     Some(name.trim().to_string())
+}
+
+/// The numeric uid in `ps -o uid= -p <pid>` output, e.g. `" 10123\n"`.
+fn parse_ps_uid(output: &str) -> Result<u32> {
+    let uid = output.trim();
+    uid.parse()
+        .map_err(|_| anyhow!("bad uid from ps: {:?}", uid))
 }
 
 /// Master-era `addLibPath` + `FindLibPaths`; dev appends the apk paths in
@@ -422,5 +440,13 @@ mod tests {
         );
         assert_eq!(first_package_name(""), None);
         assert_eq!(first_package_name("no-colon"), None);
+    }
+
+    /// R31-P1: `ps -o uid=` output parses to a u32.
+    #[test]
+    fn parse_ps_uid_parses_numeric_uid() {
+        assert_eq!(parse_ps_uid("  10123\n").unwrap(), 10123);
+        assert!(parse_ps_uid("adb").is_err());
+        assert!(parse_ps_uid("").is_err());
     }
 }

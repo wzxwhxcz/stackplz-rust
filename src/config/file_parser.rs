@@ -25,7 +25,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::base0::{de_null_seq, parse_base0_u64};
+use super::base0::{de_null_scalar, de_null_seq, parse_base0_u64};
 use super::point_arg::{PointArg, EBPF_SYS_ALL, EBPF_SYS_ENTER, EBPF_SYS_EXIT, EBPF_UPROBE_ENTER};
 use crate::argtype::consts::{INT, POINTER, UINT, UINT64};
 
@@ -35,7 +35,7 @@ use crate::argtype::consts::{INT, POINTER, UINT, UINT64};
 #[serde(deny_unknown_fields)]
 pub struct ParamConfig {
     /// Parameter name (optional, defaults to "a0", "a1", etc.)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub name: String,
 
     /// Type name: "int", "uint", "str", "buf", "ptr", struct names, etc.
@@ -43,15 +43,15 @@ pub struct ParamConfig {
     pub type_name: String,
 
     /// Format hint: "hex", "hexdump", "inotify_flags", "access_flags", etc.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub format: String,
 
     /// Size for arrays/buffers: numeric string or register name
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub size: String,
 
     /// Additional config (reserved for future use)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub more: String,
 
     /// Filter expressions (e.g., ["==1234", ">100"])
@@ -59,11 +59,11 @@ pub struct ParamConfig {
     pub filter: Vec<String>,
 
     /// Register name override (e.g., "x3" instead of default arg_index)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub reg: String,
 
     /// Read-op expression (e.g., "sp+0x20-0x8.+8")
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub read_op: String,
 }
 
@@ -77,7 +77,7 @@ pub struct PointConfig {
 
     /// Kill signal sent when this point fires, e.g. "SIGSTOP" (Go config_module.go:297-298);
     /// empty means none. The enter/exit/all vocabulary belongs to ParamConfig.more, not to this field.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub signal: String,
 
     /// Parameter list
@@ -152,7 +152,7 @@ impl<'de> serde::de::Deserialize<'de> for SyscallPointConfig {
                             if signal.is_some() {
                                 return Err(de::Error::duplicate_field("signal"));
                             }
-                            signal = Some(map.next_value()?);
+                            signal = Some(map.next_value::<Option<String>>()?);
                         }
                         Field::Params => {
                             if params.is_some() {
@@ -164,7 +164,7 @@ impl<'de> serde::de::Deserialize<'de> for SyscallPointConfig {
                 }
                 let nr = nr.ok_or_else(|| de::Error::missing_field("nr"))?;
                 let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
-                let signal = signal.unwrap_or_default();
+                let signal = signal.flatten().unwrap_or_default();
                 let params = params.flatten().unwrap_or_default();
                 Ok(SyscallPointConfig {
                     nr,
@@ -1005,8 +1005,9 @@ points:
         assert!(file.points[0].params.is_empty());
     }
 
-    /// R29-N1 contrast: null on scalar fields still errors, and unknown
-    /// fields are still rejected even when a slice is null.
+    /// R33-N1S contrast: the required syscall point `name` still rejects null
+    /// (it is mandatory, not a `#[serde(default)]` scalar), and unknown fields
+    /// are still rejected even when a slice is null.
     #[test]
     fn null_scalar_and_unknown_fields_still_error() {
         let err = serde_json::from_str::<SyscallFileConfig>(
@@ -1023,5 +1024,69 @@ points:
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown"), "{err}");
+    }
+
+    /// R33-N1S: explicit JSON null on optional scalar fields must behave like
+    /// Go `encoding/json` (null → zero value), not error.
+    #[test]
+    fn json_null_scalar_fields_parse_ok() {
+        let param: ParamConfig = serde_json::from_str(
+            r#"{"type":"int","name":null,"format":null,"size":null,"more":null,"reg":null,"read_op":null}"#,
+        )
+        .expect("param scalar nulls must parse");
+        assert_eq!(param.name, "");
+        assert_eq!(param.format, "");
+        assert_eq!(param.size, "");
+        assert_eq!(param.more, "");
+        assert_eq!(param.reg, "");
+        assert_eq!(param.read_op, "");
+
+        let point: PointConfig = serde_json::from_str(r#"{"name":"open","signal":null}"#)
+            .expect("point signal null must parse");
+        assert_eq!(point.signal, "");
+
+        let syscall: SyscallPointConfig =
+            serde_json::from_str(r#"{"nr":63,"name":"read","signal":null}"#)
+                .expect("syscall point signal null must parse");
+        assert_eq!(syscall.point.signal, "");
+    }
+
+    /// R33-N1S: YAML null on optional scalar fields parses as the empty string
+    /// (serde_yaml used to read the null scalar as the literal `"null"`).
+    #[test]
+    fn yaml_null_scalar_fields_parse_empty_string() {
+        let param: ParamConfig = serde_yaml::from_str(
+            "type: int\nname: null\nformat: null\nsize: null\nmore: null\nreg: null\nread_op: null\n",
+        )
+        .expect("param YAML scalar nulls must parse");
+        assert_eq!(param.name, "");
+        assert_eq!(param.format, "");
+        assert_eq!(param.size, "");
+        assert_eq!(param.more, "");
+        assert_eq!(param.reg, "");
+        assert_eq!(param.read_op, "");
+
+        let point: PointConfig = serde_yaml::from_str("name: open\nsignal: null\n")
+            .expect("point YAML signal null must parse");
+        assert_eq!(point.signal, "");
+
+        let syscall: SyscallPointConfig =
+            serde_yaml::from_str("nr: 63\nname: read\nsignal: null\n")
+                .expect("syscall point YAML signal null must parse");
+        assert_eq!(syscall.point.signal, "");
+    }
+
+    /// R33-N1S contrast: missing keys and explicit `""` still yield empty
+    /// strings (the asymmetry was only explicit null).
+    #[test]
+    fn missing_and_empty_scalar_fields_still_default() {
+        let param: ParamConfig =
+            serde_json::from_str(r#"{"type":"int"}"#).expect("missing scalar fields must parse");
+        assert_eq!(param.name, "");
+        assert_eq!(param.format, "");
+
+        let param: ParamConfig =
+            serde_json::from_str(r#"{"type":"int","format":""}"#).expect("empty string must parse");
+        assert_eq!(param.format, "");
     }
 }

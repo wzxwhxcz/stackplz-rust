@@ -21,7 +21,7 @@
 //! }
 //! ```
 
-use super::base0::{de_null_seq, underscore_ok};
+use super::base0::{de_null_scalar, de_null_seq, underscore_ok};
 use serde::{Deserialize, Serialize};
 
 /// Symbols and offsets for one hook point. Unknown fields are rejected so an
@@ -46,7 +46,7 @@ pub struct BaseHookConfig {
 #[serde(deny_unknown_fields)]
 pub struct LibHookConfig {
     pub library: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_scalar")]
     pub disable: bool,
     #[serde(default, deserialize_with = "de_null_seq")]
     pub configs: Vec<BaseHookConfig>,
@@ -231,5 +231,14 @@ mod tests {
             .expect("empty arrays must parse");
         assert!(cfg.library_dirs.is_empty());
         assert!(cfg.libs.is_empty());
+    }
+
+    /// R33-N1S: explicit JSON null on the optional scalar `disable` must
+    /// behave like Go `encoding/json` (null → false), not error.
+    #[test]
+    fn json_null_disable_parses_false() {
+        let lib: LibHookConfig = serde_json::from_str(r#"{"library":"libc.so","disable":null}"#)
+            .expect("disable:null must parse");
+        assert!(!lib.disable);
     }
 }

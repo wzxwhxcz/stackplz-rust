@@ -76,3 +76,13 @@ where
 {
     Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
+
+/// Serde helper: explicit null (JSON/YAML) deserializes as the type's
+/// default value (Go `encoding/json` treats null as a no-op for scalars).
+pub(crate) fn de_null_scalar<'de, T, D>(d: D) -> Result<T, D::Error>
+where
+    T: Deserialize<'de> + Default,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}

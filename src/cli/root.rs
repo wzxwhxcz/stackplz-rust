@@ -268,15 +268,24 @@ fn add_lib_paths(
         if std::path::Path::new(apk_path).exists() {
             push_unique(&mut global.library_dirs, apk_path);
         }
-        let lib_search_path = format!("{}/lib/arm64", apk_path.trim_end_matches(".apk"));
-        if std::path::Path::new(&lib_search_path).exists() {
-            push_unique(&mut global.library_dirs, &lib_search_path);
+        if let Some(lib_search_path) = lib_search_path_for_apk(apk_path) {
+            if lib_search_path.exists() {
+                push_unique(&mut global.library_dirs, &lib_search_path.to_string_lossy());
+            }
         }
     }
     for dir in &global.library_dirs {
         push_unique(&mut target.library_dirs, dir);
     }
     Ok(())
+}
+
+/// Lib search dir lives beside the apk, not inside it — Go joins the
+/// parent dir with `lib/arm64` (Go `addLibPath` drops the file segment).
+fn lib_search_path_for_apk(apk_path: &str) -> Option<std::path::PathBuf> {
+    std::path::Path::new(apk_path)
+        .parent()
+        .map(|p| p.join("lib").join("arm64"))
 }
 
 fn push_unique(list: &mut Vec<String>, value: &str) {
@@ -298,6 +307,7 @@ fn run_capture(program: &str, args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
     use crate::config::global::GlobalConfig;
+    use std::path::PathBuf;
 
     #[test]
     fn tid_blacklist_fills_both_the_list_and_the_legacy_array() {
@@ -340,6 +350,24 @@ mod tests {
         assert_eq!(
             filters.tname_blacklist,
             vec!["beta".to_string(), "gamma".to_string()]
+        );
+    }
+
+    /// R30-N2: the lib search dir is the apk's parent + `lib/arm64`, not the
+    /// apk path minus the `.apk` suffix (`base` dirs never exist).
+    #[test]
+    fn lib_search_path_for_apk_uses_parent_dir() {
+        assert_eq!(
+            lib_search_path_for_apk("/data/app/com.x-AB12/base.apk"),
+            Some(PathBuf::from("/data/app/com.x-AB12/lib/arm64"))
+        );
+        assert_eq!(
+            lib_search_path_for_apk("/data/app/com.x-AB12/split_config.arm64_v8a.apk"),
+            Some(PathBuf::from("/data/app/com.x-AB12/lib/arm64"))
+        );
+        assert_eq!(
+            lib_search_path_for_apk("/data/app/com.x-AB12/base"),
+            Some(PathBuf::from("/data/app/com.x-AB12/lib/arm64"))
         );
     }
 

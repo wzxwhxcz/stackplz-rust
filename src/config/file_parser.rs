@@ -72,6 +72,11 @@ fn de_null_vec<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Er
     Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
+/// Serde helper: explicit null (JSON/YAML) deserializes as an empty vec.
+fn de_null_params<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<ParamConfig>, D::Error> {
+    Ok(Option::<Vec<ParamConfig>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Hook point configuration.
 /// Mirrors `PointConfig` in config_file.go:22-26.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +91,7 @@ pub struct PointConfig {
     pub signal: String,
 
     /// Parameter list
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_params")]
     pub params: Vec<ParamConfig>,
 }
 
@@ -986,6 +991,28 @@ points:
         let param: ParamConfig = serde_yaml::from_str("type: int\nfilter: null\n")
             .expect("param YAML filter null must parse");
         assert!(param.filter.is_empty());
+    }
+
+    /// R30-N1X: explicit null on `PointConfig.params` must behave like Go
+    /// (null → nil slice → empty), not error.
+    #[test]
+    fn json_null_point_params_parses_empty() {
+        let file: UprobeFileConfig = serde_json::from_str(
+            r#"{"type":"uprobe","library":"libc.so","points":[{"name":"open","params":null}]}"#,
+        )
+        .expect("point params:null must parse");
+        assert_eq!(file.points.len(), 1);
+        assert!(file.points[0].params.is_empty());
+    }
+
+    /// R30-N1X: YAML `params: null` behaves like JSON null.
+    #[test]
+    fn yaml_null_point_params_parses_empty() {
+        let file: UprobeFileConfig = serde_yaml::from_str(
+            "type: uprobe\nlibrary: libc.so\npoints:\n  - name: open\n    params: null\n",
+        )
+        .expect("point YAML params null must parse");
+        assert!(file.points[0].params.is_empty());
     }
 
     /// R29-N1 contrast: null on scalar fields still errors, and unknown

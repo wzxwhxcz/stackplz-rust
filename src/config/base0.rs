@@ -5,6 +5,9 @@
 //! hex, `0b`/`0B` binary, `0o`/`0O`/`0` octal, else decimal); underscores are
 //! accepted between digits, or right after the base prefix, like Go literals.
 
+use serde::de::{self, Deserializer};
+use serde::Deserialize;
+
 /// Go's underscore rule for integer literals: `_` may appear between digits,
 /// or immediately after the base prefix, but never leading/trailing/
 /// consecutive.
@@ -63,4 +66,13 @@ pub fn parse_base0_u64(s: &str) -> Result<u64, String> {
         cleaned.parse::<u64>()
     };
     parsed.map_err(|e| format!("invalid number literal: {s}: {e}"))
+}
+
+/// Serde helper: explicit null (JSON/YAML) deserializes as an empty vec.
+pub(crate) fn de_null_seq<'de, T, D>(d: D) -> Result<Vec<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }

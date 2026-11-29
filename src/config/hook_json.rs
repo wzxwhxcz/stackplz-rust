@@ -21,7 +21,7 @@
 //! }
 //! ```
 
-use super::base0::underscore_ok;
+use super::base0::{de_null_seq, underscore_ok};
 use serde::{Deserialize, Serialize};
 
 /// Symbols and offsets for one hook point. Unknown fields are rejected so an
@@ -32,9 +32,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaseHookConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub symbols: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub offsets: Vec<String>,
 }
 
@@ -48,7 +48,7 @@ pub struct LibHookConfig {
     pub library: String,
     #[serde(default)]
     pub disable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub configs: Vec<BaseHookConfig>,
 }
 
@@ -67,9 +67,9 @@ pub struct LibHookConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookConfig {
-    #[serde(rename = "library_dirs", default)]
+    #[serde(rename = "library_dirs", default, deserialize_with = "de_null_seq")]
     pub library_dirs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub libs: Vec<LibHookConfig>,
 }
 
@@ -190,5 +190,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+
+    /// R32-N1H: explicit null on all five Vec fields must behave like Go
+    /// `encoding/json` (null → nil slice → empty), not error.
+    #[test]
+    fn json_null_hook_slice_fields_parse_ok() {
+        let base: BaseHookConfig =
+            serde_json::from_str(r#"{"symbols":null}"#).expect("symbols:null must parse");
+        assert!(base.symbols.is_empty());
+
+        let base: BaseHookConfig =
+            serde_json::from_str(r#"{"offsets":null}"#).expect("offsets:null must parse");
+        assert!(base.offsets.is_empty());
+
+        let lib: LibHookConfig = serde_json::from_str(r#"{"library":"libc.so","configs":null}"#)
+            .expect("configs:null must parse");
+        assert!(lib.configs.is_empty());
+
+        let cfg: HookConfig = serde_json::from_str(r#"{"library_dirs":null,"libs":null}"#)
+            .expect("library_dirs/libs:null must parse");
+        assert!(cfg.library_dirs.is_empty());
+        assert!(cfg.libs.is_empty());
+    }
+
+    /// R32-N1H contrast: missing keys and explicit `[]` still parse as empty
+    /// vecs (the asymmetry was only explicit null).
+    #[test]
+    fn missing_and_empty_hook_slices_parse_ok() {
+        let base: BaseHookConfig =
+            serde_json::from_str("{}").expect("missing symbols/offsets must parse");
+        assert!(base.symbols.is_empty());
+        assert!(base.offsets.is_empty());
+
+        let lib: LibHookConfig = serde_json::from_str(r#"{"library":"libc.so","configs":[]}"#)
+            .expect("empty configs must parse");
+        assert!(lib.configs.is_empty());
+
+        let cfg: HookConfig = serde_json::from_str(r#"{"library_dirs":[],"libs":[]}"#)
+            .expect("empty arrays must parse");
+        assert!(cfg.library_dirs.is_empty());
+        assert!(cfg.libs.is_empty());
     }
 }

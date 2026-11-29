@@ -55,7 +55,7 @@ pub struct ParamConfig {
     pub more: String,
 
     /// Filter expressions (e.g., ["==1234", ">100"])
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_vec")]
     pub filter: Vec<String>,
 
     /// Register name override (e.g., "x3" instead of default arg_index)
@@ -65,6 +65,11 @@ pub struct ParamConfig {
     /// Read-op expression (e.g., "sp+0x20-0x8.+8")
     #[serde(default)]
     pub read_op: String,
+}
+
+/// Serde helper: explicit null (JSON/YAML) deserializes as an empty vec.
+fn de_null_vec<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
 }
 
 /// Hook point configuration.
@@ -158,14 +163,14 @@ impl<'de> serde::de::Deserialize<'de> for SyscallPointConfig {
                             if params.is_some() {
                                 return Err(de::Error::duplicate_field("params"));
                             }
-                            params = Some(map.next_value()?);
+                            params = Some(map.next_value::<Option<Vec<ParamConfig>>>()?);
                         }
                     }
                 }
                 let nr = nr.ok_or_else(|| de::Error::missing_field("nr"))?;
                 let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
                 let signal = signal.unwrap_or_default();
-                let params = params.unwrap_or_default();
+                let params = params.flatten().unwrap_or_default();
                 Ok(SyscallPointConfig {
                     nr,
                     point: PointConfig {
@@ -258,13 +263,13 @@ impl<'de> serde::de::Deserialize<'de> for UprobeFileConfig {
                             if points.is_some() {
                                 return Err(de::Error::duplicate_field("points"));
                             }
-                            points = Some(map.next_value()?);
+                            points = Some(map.next_value::<Option<Vec<PointConfig>>>()?);
                         }
                     }
                 }
                 let config_type = config_type.ok_or_else(|| de::Error::missing_field("type"))?;
                 let library = library.ok_or_else(|| de::Error::missing_field("library"))?;
-                let points = points.unwrap_or_default();
+                let points = points.flatten().unwrap_or_default();
                 Ok(UprobeFileConfig {
                     base: FileConfig { config_type },
                     library,
@@ -332,12 +337,12 @@ impl<'de> serde::de::Deserialize<'de> for SyscallFileConfig {
                             if points.is_some() {
                                 return Err(de::Error::duplicate_field("points"));
                             }
-                            points = Some(map.next_value()?);
+                            points = Some(map.next_value::<Option<Vec<SyscallPointConfig>>>()?);
                         }
                     }
                 }
                 let config_type = config_type.ok_or_else(|| de::Error::missing_field("type"))?;
-                let points = points.unwrap_or_default();
+                let points = points.flatten().unwrap_or_default();
                 Ok(SyscallFileConfig {
                     base: FileConfig { config_type },
                     points,
@@ -947,5 +952,59 @@ points:
         assert_eq!(file.library, "libc.so");
         assert_eq!(file.points.len(), 1);
         assert_eq!(file.points[0].params.len(), 2);
+    }
+
+    /// R29-N1: JSON explicit null on slice fields must behave like Go
+    /// `encoding/json` (null → nil slice → empty), not error.
+    #[test]
+    fn json_null_slice_fields_parse_ok() {
+        let file: SyscallFileConfig = serde_json::from_str(r#"{"type":"syscall","points":null}"#)
+            .expect("syscall file points:null must parse");
+        assert_eq!(file.base.config_type, "syscall");
+        assert_eq!(file.points.len(), 0);
+
+        let point: SyscallPointConfig =
+            serde_json::from_str(r#"{"nr":63,"name":"read","params":null}"#)
+                .expect("syscall point params:null must parse");
+        assert_eq!(point.nr, 63);
+        assert_eq!(point.point.params.len(), 0);
+
+        let param: ParamConfig = serde_json::from_str(r#"{"type":"int","filter":null}"#)
+            .expect("param filter:null must parse");
+        assert!(param.filter.is_empty());
+
+        let file: UprobeFileConfig =
+            serde_json::from_str(r#"{"type":"uprobe","library":"libc.so","points":null}"#)
+                .expect("uprobe file points:null must parse");
+        assert_eq!(file.library, "libc.so");
+        assert_eq!(file.points.len(), 0);
+    }
+
+    /// R29-N1: YAML null on filter behaves the same as JSON null.
+    #[test]
+    fn yaml_null_filter_parses_empty() {
+        let param: ParamConfig = serde_yaml::from_str("type: int\nfilter: null\n")
+            .expect("param YAML filter null must parse");
+        assert!(param.filter.is_empty());
+    }
+
+    /// R29-N1 contrast: null on scalar fields still errors, and unknown
+    /// fields are still rejected even when a slice is null.
+    #[test]
+    fn null_scalar_and_unknown_fields_still_error() {
+        let err = serde_json::from_str::<SyscallFileConfig>(
+            r#"{"type":"syscall","points":[{"name":null}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid type: null"),
+            "scalar null must error: {err}"
+        );
+
+        let err = serde_json::from_str::<SyscallFileConfig>(
+            r#"{"type":"syscall","points":null,"unknown":1}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown"), "{err}");
     }
 }

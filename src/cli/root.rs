@@ -241,14 +241,16 @@ fn package_by_name(name: &str) -> Result<PackageInfo> {
 /// (`origin/master:cli/cmd/root.go:104`).
 fn package_by_uid(uid: u32) -> Result<String> {
     let output = run_capture("pm", &["list", "package", "--uid", &uid.to_string()])?;
-    let line = output.trim();
-    if line.is_empty() {
-        bail!("can not find package by uid={}", uid);
-    }
-    let (_, name) = line
-        .split_once(':')
-        .ok_or_else(|| anyhow!("get package name by uid={} failed, sep =>:<=", uid))?;
-    Ok(name.trim().to_string())
+    first_package_name(&output).ok_or_else(|| anyhow!("can not find package by uid={}", uid))
+}
+
+/// First `package:<name>` line of a `pm list package --uid` output. Go's
+/// `FindPackageByUid` also returns the first match (`helper.go:108-115`);
+/// shared-uid installs emit multiple lines, so taking only the first avoids a
+/// package name containing newlines.
+fn first_package_name(output: &str) -> Option<String> {
+    let (_, name) = output.lines().next()?.split_once(':')?;
+    Some(name.trim().to_string())
 }
 
 /// Master-era `addLibPath` + `FindLibPaths`; dev appends the apk paths in
@@ -409,5 +411,16 @@ mod tests {
     #[test]
     fn run_capture_success_returns_stdout() {
         assert_eq!(run_capture("echo", &["hi"]).unwrap().trim(), "hi");
+    }
+
+    /// R31-P2: shared-uid pm output takes the first package line.
+    #[test]
+    fn first_package_name_takes_first_line() {
+        assert_eq!(
+            first_package_name("package:com.a\npackage:com.b"),
+            Some("com.a".to_string())
+        );
+        assert_eq!(first_package_name(""), None);
+        assert_eq!(first_package_name("no-colon"), None);
     }
 }

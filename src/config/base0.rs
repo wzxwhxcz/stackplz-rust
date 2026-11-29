@@ -5,7 +5,7 @@
 //! hex, `0b`/`0B` binary, `0o`/`0O`/`0` octal, else decimal); underscores are
 //! accepted between digits, or right after the base prefix, like Go literals.
 
-use serde::de::{self, Deserializer};
+use serde::de::Deserializer;
 use serde::Deserialize;
 
 /// Go's underscore rule for integer literals: `_` may appear between digits,

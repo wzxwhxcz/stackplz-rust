@@ -220,7 +220,20 @@ impl StackProbeModule {
         ));
 
         // 10. Attach uprobe programs.
+        // N3: symbol resolution always reads the extracted library
+        // (`self.probe.library`), but the attach target is the file the
+        // process actually maps: when the library lives only inside an APK,
+        // that is the APK itself at `non_elf_offset + file_offset` — the
+        // process maps the APK member directly (APK `.so` entries are stored
+        // uncompressed), so attaching to the extracted copy would never fire.
+        // Go passes the same triple to the ebpfmanager Probe
+        // (`user/module/stack.go:73/75/84/86`).
         let library = &self.probe.library;
+        let (attach_path, attach_base) = if self.probe.non_elf_offset > 0 {
+            (&self.probe.real_file_path, self.probe.non_elf_offset)
+        } else {
+            (library, 0)
+        };
         // Keep every link alive until the poll loop ends: `Link::drop` calls
         // `bpf_link__destroy`, so a per-iteration local would detach the uprobe
         // immediately. A Vec (not mem::forget) also detaches them on `?` unwind.
@@ -241,16 +254,17 @@ impl StackProbeModule {
                 .find(|p| p.name() == prog_name.as_str())
                 .ok_or_else(|| anyhow!("program {prog_name} not found in BPF object"))?;
 
-            let attach_offset = if !point.symbol.is_empty() {
+            let file_offset = if !point.symbol.is_empty() {
                 let elf_bytes = std::fs::read(library)?;
                 bpf_common::resolve_symbol_offset(&elf_bytes, &point.symbol)? + point.offset
             } else {
                 point.offset
             };
+            let attach_offset = file_offset + attach_base;
 
-            links.push(prog.attach_uprobe(false, -1, library, attach_offset as usize)?);
+            links.push(prog.attach_uprobe(false, -1, attach_path, attach_offset as usize)?);
             logger.println(&format!(
-                "{NAME}\tattached {prog_name} to {library} at offset 0x{attach_offset:x}"
+                "{NAME}\tattached {prog_name} to {attach_path} at offset 0x{attach_offset:x}"
             ));
         }
 
@@ -544,6 +558,8 @@ mod tests {
             library: String::new(),
             symbol: "open".into(),
             offset: 0,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
         }
     }
 

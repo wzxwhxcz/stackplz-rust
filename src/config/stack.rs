@@ -248,6 +248,14 @@ pub struct ProbeConfig {
     pub symbol: String,
     /// Target file offset (0 if hooking by symbol).
     pub offset: u64,
+    /// N3: the file the target process actually maps. For a plain on-disk
+    /// library this equals `library`; when the library lives only inside an
+    /// APK it is the APK path, and the attach target is this file at
+    /// `non_elf_offset + offset` (Go `RealFilePath`, `config_uprobe.go:9-24`).
+    pub real_file_path: String,
+    /// N3: the member's data offset inside `real_file_path` (0 for a plain
+    /// on-disk library). Go `NonElfOffset` (`config_uprobe.go:9-24`).
+    pub non_elf_offset: u64,
 }
 
 impl ProbeConfig {
@@ -324,6 +332,8 @@ mod tests {
             library: tmp_lib(),
             symbol: String::new(),
             offset: 0,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
         };
         assert!(p.check().is_err());
     }
@@ -336,6 +346,8 @@ mod tests {
             library: tmp_lib(),
             symbol: "open".into(),
             offset: 0x1000,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
         };
         assert!(p.check().is_err());
     }
@@ -351,6 +363,8 @@ mod tests {
             library: tmp_lib(),
             symbol: String::new(),
             offset: 0x1000,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
         };
         assert!(p.check().is_ok());
         assert!(p.symbol.is_empty());
@@ -365,6 +379,8 @@ mod tests {
             library: tmp_lib(),
             symbol: "open".into(),
             offset: 0,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
         };
         assert!(p.check().is_ok());
         assert_eq!(p.symbol, "open");

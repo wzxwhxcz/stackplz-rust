@@ -7,7 +7,7 @@ pub mod hexdump;
 pub mod reg;
 
 pub use consts::*;
-pub use fs::{find_lib, read_maps_by_pid};
+pub use fs::{find_lib, find_lib_resolved, read_maps_by_pid, ResolvedLib};
 pub use hexdump::{
     hex_dump_pure, pretty_byte_slice, COLOR_BLUE, COLOR_GREEN, COLOR_RED, COLOR_RESET, COLOR_YELLOW,
 };

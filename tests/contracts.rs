@@ -48,6 +48,8 @@ fn probe_config_offset_only_keeps_symbol_empty() {
         library: lib.into(),
         symbol: String::new(),
         offset: 0x1000,
+        real_file_path: String::new(),
+        non_elf_offset: 0,
     };
     assert!(p.check().is_ok());
     // Review F5: a fabricated random symbol made every offset-only hook fail
@@ -65,6 +67,8 @@ fn probe_config_needs_symbol_xor_offset() {
         library: lib.into(),
         symbol: String::new(),
         offset: 0,
+        real_file_path: String::new(),
+        non_elf_offset: 0,
     };
     assert!(neither.check().is_err());
     let mut both = ProbeConfig {
@@ -73,6 +77,8 @@ fn probe_config_needs_symbol_xor_offset() {
         library: lib.into(),
         symbol: "open".into(),
         offset: 0x100,
+        real_file_path: String::new(),
+        non_elf_offset: 0,
     };
     assert!(both.check().is_err());
 }

@@ -168,8 +168,9 @@ fn run_func(global: &GlobalConfig, target: &TargetConfig) -> Result<(), RunError
 #[derive(Debug)]
 struct WDispatch {
     /// Remaining `-w` points for the stack module (`None` when there is no
-    /// `-w` input or nothing remains).
-    w_points: Option<(String, Vec<crate::config::UprobeArgs>)>,
+    /// `-w` input or nothing remains). The resolved library carries the
+    /// attach triple (N3) so the container probe can attach to an APK member.
+    w_points: Option<(crate::util::ResolvedLib, Vec<crate::config::UprobeArgs>)>,
     /// Syscall names bound into the table, for the `-s` spec merge.
     bound_names: Vec<String>,
 }
@@ -205,10 +206,10 @@ fn dispatch_w_points(
             bound_names: Vec::new(),
         });
     }
-    let library = crate::util::find_lib(&global.library, &target.library_dirs)?;
+    let resolved = crate::util::find_lib_resolved(&global.library, &target.library_dirs)?;
     let points = crate::config::point_parser::parse_hook_point(
         &global.hook_point,
-        &library,
+        &resolved.lib_path,
         global.dump_hex,
     )?;
     let mut bound_names = Vec::new();
@@ -223,7 +224,7 @@ fn dispatch_w_points(
     let w_points = if remaining.is_empty() {
         None
     } else {
-        Some((library, remaining))
+        Some((resolved, remaining))
     };
     Ok(WDispatch {
         w_points,
@@ -536,7 +537,7 @@ fn run_modules(
     target: &TargetConfig,
     table: crate::config::SyscallPointTable,
     selection: crate::config::SyscallSelection,
-    w_points: Option<(String, Vec<crate::config::UprobeArgs>)>,
+    w_points: Option<(crate::util::ResolvedLib, Vec<crate::config::UprobeArgs>)>,
 ) -> Result<(), RunError> {
     install_signal_handler();
 
@@ -759,11 +760,11 @@ mod tests {
         let mut table = crate::config::SyscallPointTable::embedded().unwrap();
         let dispatch = dispatch_w_points(&global, &target, &mut table).unwrap();
         assert_eq!(dispatch.bound_names, ["write"]);
-        let (lib_path, remaining) = dispatch.w_points.expect("unbound point must remain");
+        let (resolved, remaining) = dispatch.w_points.expect("unbound point must remain");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "openat");
         assert!(!remaining[0].bind_syscall);
-        assert!(lib_path.ends_with("libtest.so"));
+        assert!(resolved.lib_path.ends_with("libtest.so"));
         let enter_names: Vec<&str> = table
             .by_name("write")
             .unwrap()

@@ -20,7 +20,7 @@ use crate::config::{
     EBPF_UPROBE_ENTER,
 };
 use crate::module::{StackProbeModule, MODULE_NAME_STACK};
-use crate::util::find_lib;
+use crate::util::{find_lib_resolved, ResolvedLib};
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -98,11 +98,13 @@ pub fn build_stack_config(global: &GlobalConfig, target: &TargetConfig) -> Resul
 /// `parse_hook_point`; a config entry names only a symbol or an offset and has
 /// no argument list, so the point needs no `point_args`. Without this the probe
 /// carries zero points and `StackProbeModule` attaches nothing at all.
-fn uprobe_point(library: &str, symbol: &str, offset: u64) -> crate::config::UprobeArgs {
+fn uprobe_point(resolved: &ResolvedLib, symbol: &str, offset: u64) -> crate::config::UprobeArgs {
     crate::config::UprobeArgs {
-        lib_path: library.to_string(),
+        lib_path: resolved.lib_path.clone(),
+        real_file_path: resolved.real_file_path.clone(),
         symbol: symbol.to_string(),
         offset,
+        non_elf_offset: resolved.non_elf_offset,
         ..Default::default()
     }
 }
@@ -123,13 +125,17 @@ fn is_offset_marker(s: &str) -> bool {
 /// segments: symbol+offset; three+ → error), `signal` feeds the kill
 /// signal (N1), `params` become point args.
 fn dev_point_to_uprobe_args(
-    library: &str,
+    resolved: &ResolvedLib,
     index: usize,
     point: &PointConfig,
 ) -> Result<UprobeArgs> {
     let mut ua = UprobeArgs::new();
     ua.index = index as u32;
-    ua.lib_path = library.to_string();
+    ua.lib_path = resolved.lib_path.clone();
+    // N3: the point carries the attach triple so the module can attach to
+    // the APK member when the library lives only inside an APK.
+    ua.real_file_path = resolved.real_file_path.clone();
+    ua.non_elf_offset = resolved.non_elf_offset;
     ua.name = point.name.clone();
 
     let parts: Vec<&str> = point.name.split('+').collect();
@@ -224,14 +230,14 @@ fn renumber_probe_points(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) {
 /// Build the uprobe probes. Mirrors `parseConfig` / `Parse_HookPoint`.
 ///
 /// `w_points` carries the `-w/--point` points already parsed (and dispatched)
-/// by `run_func` (round 11 / P1): `Some((library, points))` uses them directly;
+/// by `run_func` (round 11 / P1): `Some((resolved, points))` uses them directly;
 /// `None` means no `-w` points remain (none given, or all were bound). Points
 /// from `-w` and `-c/--config` are merged into one list and renumbered once at
 /// the end (R15-5 / R15-7).
 fn build_probes(
     global: &GlobalConfig,
     target: &TargetConfig,
-    w_points: Option<(String, Vec<UprobeArgs>)>,
+    w_points: Option<(ResolvedLib, Vec<UprobeArgs>)>,
 ) -> Result<Vec<(ProbeConfig, Vec<UprobeArgs>)>> {
     let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = Vec::new();
 
@@ -246,19 +252,23 @@ fn build_probes(
     // 1. `-w/--point` remaining points: one library, one probe, many points.
     // They merge with the `-c/--config` probes below (R15-5 / R15-7); the
     // whole list is renumbered once after the config loop.
-    if let Some((library, points)) = w_points {
+    if let Some((resolved, points)) = w_points {
         if !points.is_empty() {
             let probe = ProbeConfig {
                 sconfig: sconfig.clone(),
                 lib_name: String::new(),
-                library,
+                library: resolved.lib_path.clone(),
                 symbol: String::new(),
                 offset: 0,
+                // N3: `-w` resolves through the same APK fallback; the
+                // container probe carries the attach triple.
+                real_file_path: resolved.real_file_path.clone(),
+                non_elf_offset: resolved.non_elf_offset,
             };
-            // Container probe: `find_lib` already validated the library path;
-            // the symbol/offset rule in `ProbeConfig::check` applies to
-            // per-symbol probes, not to a library-level carrier whose points
-            // carry the attach attributes.
+            // Container probe: `find_lib_resolved` already validated the
+            // library path; the symbol/offset rule in `ProbeConfig::check`
+            // applies to per-symbol probes, not to a library-level carrier
+            // whose points carry the attach attributes.
             probes.push((probe, points));
         }
     }
@@ -299,7 +309,8 @@ fn build_probes(
                     }
                     continue;
                 }
-                let library = find_lib(&lib_hook.library, &hook_cfg.library_dirs)?;
+                let resolved = find_lib_resolved(&lib_hook.library, &hook_cfg.library_dirs)?;
+                let library = resolved.lib_path.clone();
                 for base in &lib_hook.configs {
                     for symbol in &base.symbols {
                         let symbol = symbol.trim();
@@ -316,9 +327,11 @@ fn build_probes(
                             library: library.clone(),
                             symbol: symbol.to_string(),
                             offset: 0,
+                            real_file_path: resolved.real_file_path.clone(),
+                            non_elf_offset: resolved.non_elf_offset,
                         };
                         probe.check()?;
-                        probes.push((probe, vec![uprobe_point(&library, symbol, 0)]));
+                        probes.push((probe, vec![uprobe_point(&resolved, symbol, 0)]));
                     }
                     for offset in &base.offsets {
                         let offset = offset.trim();
@@ -343,9 +356,11 @@ fn build_probes(
                             library: library.clone(),
                             symbol: String::new(),
                             offset: off,
+                            real_file_path: resolved.real_file_path.clone(),
+                            non_elf_offset: resolved.non_elf_offset,
                         };
                         probe.check()?;
-                        probes.push((probe, vec![uprobe_point(&library, "", off)]));
+                        probes.push((probe, vec![uprobe_point(&resolved, "", off)]));
                     }
                 }
             }
@@ -370,9 +385,10 @@ fn build_probes(
                 cfg.base.config_type
             );
         }
-        let library = find_lib(&cfg.library, &target.library_dirs)?;
+        let resolved = find_lib_resolved(&cfg.library, &target.library_dirs)?;
+        let library = resolved.lib_path.clone();
         for (index, point) in cfg.points.iter().enumerate() {
-            let ua = dev_point_to_uprobe_args(&library, index, point)?;
+            let ua = dev_point_to_uprobe_args(&resolved, index, point)?;
             // R12-2: a two-segment `symbol+offset` point carries its own
             // attach attributes, so its probe is a library-level carrier
             // like `-w` — `ProbeConfig::check` requires exactly one of
@@ -388,6 +404,8 @@ fn build_probes(
                     ua.symbol.clone()
                 },
                 offset: if two_segment { 0 } else { ua.offset },
+                real_file_path: resolved.real_file_path.clone(),
+                non_elf_offset: resolved.non_elf_offset,
             };
             if !two_segment {
                 probe.check()?;
@@ -649,7 +667,7 @@ where
 pub fn run(
     global: &GlobalConfig,
     target: &TargetConfig,
-    w_points: Option<(String, Vec<UprobeArgs>)>,
+    w_points: Option<(ResolvedLib, Vec<UprobeArgs>)>,
     logger: Arc<crate::logger::Logger>,
     resume: Arc<crate::signal::ConsoleResume>,
 ) -> Result<()> {
@@ -1038,6 +1056,8 @@ mod tests {
     /// `libs`) must fail loudly instead of being silently skipped. R26-S1
     /// routes such files through strict `UprobeFileConfig` deserialization,
     /// so a dev-shaped file whose library cannot be resolved fails here.
+    /// N3: zero plain hits now fall through to the APK search, so the error
+    /// is Go's `FindLibInApk` message, not the old "library not found".
     #[test]
     fn build_probes_unrecognized_shape_errors() {
         let cfg = temp_cfg_path("shape");
@@ -1048,7 +1068,10 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(format!("{err:#}").contains("library not found"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("can not find x.so in any apk"),
+            "{err:#}"
+        );
         std::fs::remove_file(&cfg).unwrap();
     }
 
@@ -1519,6 +1542,17 @@ mod tests {
             library: String::new(),
             symbol: String::new(),
             offset: 0,
+            real_file_path: String::new(),
+            non_elf_offset: 0,
+        }
+    }
+
+    /// N3: a plain on-disk `ResolvedLib` for `-w` test fixtures (no APK).
+    fn resolved_lib(path: &str) -> ResolvedLib {
+        ResolvedLib {
+            lib_path: path.to_string(),
+            real_file_path: path.to_string(),
+            non_elf_offset: 0,
         }
     }
 
@@ -1662,7 +1696,7 @@ mod tests {
     #[test]
     fn build_probes_renumbers_w_points_remaining() {
         let w_points = Some((
-            "libtest.so".to_string(),
+            resolved_lib("libtest.so"),
             vec![
                 blank_point(1, 3, 0),
                 blank_point(4, 0, 0),
@@ -1699,7 +1733,7 @@ mod tests {
         .unwrap();
         let lib = "libtest.so";
         let w_points = Some((
-            lib.to_string(),
+            resolved_lib(lib),
             crate::config::point_parser::parse_hook_point(&["foo[ptr]".to_string()], lib, false)
                 .unwrap(),
         ));

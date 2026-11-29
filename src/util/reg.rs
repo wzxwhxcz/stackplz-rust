@@ -79,6 +79,12 @@ fn parse_maps_line(line: &str) -> Option<MapSegment> {
     })
 }
 
+/// Only the parsed path of a maps line — lets `root.rs` reuse the parser for
+/// N4 without exposing [`MapSegment`].
+pub(crate) fn maps_line_path(line: &str) -> Option<String> {
+    parse_maps_line(line).map(|seg| seg.path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +112,16 @@ mod tests {
     fn parse_maps_line_garbage_returns_none() {
         assert!(parse_maps_line("garbage line").is_none());
         assert!(parse_maps_line("").is_none());
+    }
+
+    #[test]
+    fn maps_line_path_returns_parsed_path() {
+        assert_eq!(
+            maps_line_path("7e8a000000-7e8a010000 r-xp 00000000 fe:00 1234  /apex/.../libc.so"),
+            Some("/apex/.../libc.so".to_string())
+        );
+        assert_eq!(maps_line_path("garbage"), None);
+        assert_eq!(maps_line_path(""), None);
     }
 
     #[test]

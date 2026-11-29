@@ -164,6 +164,17 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
             }
         }
         add_lib_paths(global, target, name)?;
+        // N4: supplement lib dirs from each running process's maps
+        // (`root.go:229-241`). Go also adds the pids to the whitelists; the
+        // module configs rebuild their pid/uid filters from the CLI lists, so
+        // those changes would be dead.
+        for pid in find_pids_by_name(name) {
+            let lib_paths = find_lib_paths(pid)?;
+            for dir in lib_paths {
+                push_unique(&mut global.library_dirs, &dir);
+                push_unique(&mut target.library_dirs, &dir);
+            }
+        }
     }
 
     if target.pid == 0 {
@@ -180,6 +191,12 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
             let package =
                 package_by_uid(uid).map_err(|e| anyhow!("can not find pkg_uid={}: {}", uid, e))?;
             add_lib_paths(global, target, &package)?;
+            // N4: dev appends the pid's maps lib dirs after `addLibPath`
+            // (`root.go:187-195`).
+            for dir in find_lib_paths(*pid)? {
+                push_unique(&mut global.library_dirs, &dir);
+                push_unique(&mut target.library_dirs, &dir);
+            }
         }
     }
     if target.uid == 0 {
@@ -269,6 +286,65 @@ fn parse_ps_uid(output: &str) -> Result<u32> {
     let uid = output.trim();
     uid.parse()
         .map_err(|_| anyhow!("bad uid from ps: {:?}", uid))
+}
+
+/// N4: parent directories of absolute `.so` paths in a maps dump, dedup'd, in
+/// first-seen order (`FindLibPaths`, event_mmap2.go:123-139). Go reads the
+/// path with `%s` (one whitespace token), so `foo.so (deleted)` still counts.
+fn lib_dirs_from_maps(maps: &str) -> Vec<String> {
+    let mut dirs = Vec::new();
+    for line in maps.lines() {
+        let Some(path) = crate::util::reg::maps_line_path(line) else {
+            continue;
+        };
+        let path = path.split_whitespace().next().unwrap_or(&path);
+        if !path.starts_with('/') || !path.ends_with(".so") {
+            continue;
+        }
+        let Some(dir) = std::path::Path::new(path).parent() else {
+            continue;
+        };
+        let dir = dir.to_string_lossy().into_owned();
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// N4: `FindLibPaths(pid)` — read the pid's maps and collect lib search dirs.
+/// Fails loudly when the maps cannot be read, unlike the unwinder's empty-string
+/// fallback.
+fn find_lib_paths(pid: u32) -> Result<Vec<String>> {
+    Ok(lib_dirs_from_maps(&crate::util::read_maps_by_pid(pid)?))
+}
+
+/// N4: `FindPidByName` name→pid lookup (`root.go:567-584`). Go greps `^name`;
+/// we match the first whitespace field exactly instead, so `-n com.foo` cannot
+/// match a process named `com.foobar`.
+fn parse_ps_name_pids(output: &str, name: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some(name) {
+            continue;
+        }
+        if let Some(pid) = fields.next().and_then(|p| p.parse().ok()) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn find_pids_by_name(name: &str) -> Vec<u32> {
+    let output = match run_capture("ps", &["-ef", "-o", "name,pid,ppid"]) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("warn, no running process of {name}: {e}");
+            return Vec::new();
+        }
+    };
+    parse_ps_name_pids(&output, name)
 }
 
 /// Master-era `addLibPath` + `FindLibPaths`; dev appends the apk paths in
@@ -448,5 +524,40 @@ mod tests {
         assert_eq!(parse_ps_uid("  10123\n").unwrap(), 10123);
         assert!(parse_ps_uid("adb").is_err());
         assert!(parse_ps_uid("").is_err());
+    }
+
+    /// N4: absolute `.so` paths become their parent dirs, dedup'd; relative
+    /// and non-`.so` paths are dropped.
+    #[test]
+    fn lib_dirs_from_maps_collects_deduped_so_parents() {
+        let maps = "\
+55d0a00000-55d0a01000 r-xp 00000000 fe:00 1234  /apex/com.android.runtime/lib64/bionic/libc.so\n\
+55d0a01000-55d0a02000 r--p 00001000 fe:00 1234  /apex/com.android.runtime/lib64/bionic/libc.so\n\
+55d0a02000-55d0a03000 r-xp 00000000 fe:00 5678  /data/app/~~x/base.apk/lib/arm64/libnative.so\n\
+55d0a03000-55d0a04000 rw-p 00000000 fe:00 0  [anon:libc_malloc]\n\
+55d0a04000-55d0a05000 r-xp 00000000 fe:00 9012  librelative.so\n\
+55d0a05000-55d0a06000 r-xp 00000000 fe:00 9013  /data/app/deleted/libgone.so (deleted)\n";
+        assert_eq!(
+            lib_dirs_from_maps(maps),
+            vec![
+                "/apex/com.android.runtime/lib64/bionic".to_string(),
+                "/data/app/~~x/base.apk/lib/arm64".to_string(),
+                "/data/app/deleted".to_string(),
+            ]
+        );
+    }
+
+    /// N4: name matches are exact on the first field; a prefix does not match
+    /// a longer process name.
+    #[test]
+    fn parse_ps_name_pids_matches_first_field_exactly() {
+        let output = "com.foo 1234 1\ncom.foobar 5678 1\ncom.foo 9012 1234\n";
+        assert_eq!(parse_ps_name_pids(output, "com.foo"), vec![1234, 9012]);
+        assert_eq!(parse_ps_name_pids(output, "com.foobar"), vec![5678]);
+        assert_eq!(
+            parse_ps_name_pids(output, "no.such.process"),
+            Vec::<u32>::new()
+        );
+        assert_eq!(parse_ps_name_pids("", "com.foo"), Vec::<u32>::new());
     }
 }

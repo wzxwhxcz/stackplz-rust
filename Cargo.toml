@@ -48,6 +48,7 @@ bytemuck = { version = "1", features = ["derive"] }
 hex = "0.4"
 # Lazy static initialization for global filter helper
 once_cell = "1.19"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # eBPF core (replacement for cilium/ebpf + ehids/ebpfmanager)
 libbpf-rs = "0.27"

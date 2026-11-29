@@ -25,7 +25,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-use super::base0::parse_base0_u64;
+use super::base0::{de_null_seq, parse_base0_u64};
 use super::point_arg::{PointArg, EBPF_SYS_ALL, EBPF_SYS_ENTER, EBPF_SYS_EXIT, EBPF_UPROBE_ENTER};
 use crate::argtype::consts::{INT, POINTER, UINT, UINT64};
 
@@ -55,7 +55,7 @@ pub struct ParamConfig {
     pub more: String,
 
     /// Filter expressions (e.g., ["==1234", ">100"])
-    #[serde(default, deserialize_with = "de_null_vec")]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub filter: Vec<String>,
 
     /// Register name override (e.g., "x3" instead of default arg_index)
@@ -65,16 +65,6 @@ pub struct ParamConfig {
     /// Read-op expression (e.g., "sp+0x20-0x8.+8")
     #[serde(default)]
     pub read_op: String,
-}
-
-/// Serde helper: explicit null (JSON/YAML) deserializes as an empty vec.
-fn de_null_vec<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    Ok(Option::<Vec<String>>::deserialize(d)?.unwrap_or_default())
-}
-
-/// Serde helper: explicit null (JSON/YAML) deserializes as an empty vec.
-fn de_null_params<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<ParamConfig>, D::Error> {
-    Ok(Option::<Vec<ParamConfig>>::deserialize(d)?.unwrap_or_default())
 }
 
 /// Hook point configuration.
@@ -91,7 +81,7 @@ pub struct PointConfig {
     pub signal: String,
 
     /// Parameter list
-    #[serde(default, deserialize_with = "de_null_params")]
+    #[serde(default, deserialize_with = "de_null_seq")]
     pub params: Vec<ParamConfig>,
 }
 

@@ -14,7 +14,6 @@ use crate::signal::{
     auto_resume_after_event, record_stopped_after_event, ConsoleResume, SignalManager,
 };
 use anyhow::{anyhow, bail, Result};
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -246,9 +245,9 @@ impl StackProbeModule {
             ));
         }
         // Resolve every hook point to its final attach target before attaching.
-        // The dedup key is the final pair (attach_path, attach_offset) — two
-        // hook points describing the same address in different forms (symbol
-        // name vs numeric offset) then attach only once.
+        // Dedup is NOT here: `build_probes` already dedups cross-probe by final
+        // target (FIX1) — one authoritative dedup layer. This loop attaches
+        // every remaining point.
         let targets: Vec<(String, u64)> = self
             .hook_points
             .iter()
@@ -262,8 +261,6 @@ impl StackProbeModule {
                 Ok((attach_path.to_string(), file_offset + attach_base))
             })
             .collect::<Result<_>>()?;
-        let (_, skip) = dedup_attach_targets(&targets);
-        let skip: HashSet<usize> = skip.into_iter().collect();
         // Keep every link alive until the poll loop ends: `Link::drop` calls
         // `bpf_link__destroy`, so a per-iteration local would detach the uprobe
         // immediately. A Vec (not mem::forget) also detaches them on `?` unwind.
@@ -279,13 +276,6 @@ impl StackProbeModule {
                 ));
             }
             let prog_name = format!("probe_stack_{i}");
-            if skip.contains(&i) {
-                logger.println(&format!(
-                    "{NAME}\tskipping duplicate attach {prog_name} to {attach_path} at offset 0x{:x}",
-                    target.1
-                ));
-                continue;
-            }
             let prog = obj
                 .progs_mut()
                 .find(|p| p.name() == prog_name.as_str())
@@ -575,26 +565,6 @@ pub fn parse_signal_name_strict(name: &str) -> Result<u32> {
         return Ok(num);
     }
     bail!("unknown signal: {name}");
-}
-
-/// Dedup attach targets by their final (attach_path, attach_offset) identity.
-/// Returns (keep, skip): `keep` is the indices to attach (first occurrence
-/// wins), `skip` the later duplicates. A probe's identity is the address it
-/// attaches to — the same address given as a symbol and as a numeric offset
-/// must attach only once; a different path with the same offset is a
-/// genuinely different target (N3 APK vs extracted lib).
-fn dedup_attach_targets(targets: &[(String, u64)]) -> (Vec<usize>, Vec<usize>) {
-    let mut seen = HashSet::new();
-    let mut keep = Vec::new();
-    let mut skip = Vec::new();
-    for (i, target) in targets.iter().enumerate() {
-        if seen.insert(target) {
-            keep.push(i);
-        } else {
-            skip.push(i);
-        }
-    }
-    (keep, skip)
 }
 
 #[cfg(test)]
@@ -913,62 +883,5 @@ mod tests {
             format!("{err:#}").contains("uprobe event in the syscall stream"),
             "{err:#}"
         );
-    }
-
-    /// A3: two hook points in the same library describing the same address in
-    /// different forms (symbol-resolved offset vs raw numeric offset) are one
-    /// attach target — first kept, second skipped.
-    #[test]
-    fn dedup_same_library_same_address_across_forms() {
-        let targets = [
-            ("/lib/libx.so".to_string(), 0x1234),
-            ("/lib/libx.so".to_string(), 0x1234),
-        ];
-        let (keep, skip) = dedup_attach_targets(&targets);
-        assert_eq!(keep, vec![0]);
-        assert_eq!(skip, vec![1]);
-    }
-
-    /// A3: different libraries, same offset — both are distinct attach targets.
-    #[test]
-    fn dedup_different_libraries_same_offset_both_kept() {
-        let targets = [
-            ("/lib/liba.so".to_string(), 0x1234),
-            ("/lib/libb.so".to_string(), 0x1234),
-        ];
-        let (keep, skip) = dedup_attach_targets(&targets);
-        assert_eq!(keep, vec![0, 1]);
-        assert!(skip.is_empty());
-    }
-
-    /// A3: an APK path and an extracted path sharing the same raw offset are
-    /// different attach targets (N3: the APK path carries a non_elf_offset base
-    /// and the process maps the APK member, not the extracted copy).
-    #[test]
-    fn dedup_apk_path_vs_extracted_path_both_kept() {
-        let targets = [
-            ("/data/app/example/example.apk".to_string(), 0x1234),
-            ("/data/app/example/lib/arm64/libx.so".to_string(), 0x1234),
-        ];
-        let (keep, skip) = dedup_attach_targets(&targets);
-        assert_eq!(keep, vec![0, 1]);
-        assert!(skip.is_empty());
-    }
-
-    /// A3: duplicates anywhere are skipped in first-seen order, keeping later
-    /// distinct targets.
-    #[test]
-    fn dedup_mixed_list_skips_duplicates_in_first_seen_order() {
-        let targets = [
-            ("/lib/liba.so".to_string(), 0x10),
-            ("/lib/libb.so".to_string(), 0x20),
-            ("/lib/liba.so".to_string(), 0x10), // duplicate of 0
-            ("/lib/libc.so".to_string(), 0x30),
-            ("/lib/libb.so".to_string(), 0x20), // duplicate of 1
-            ("/lib/liba.so".to_string(), 0x40), // same lib, different offset — distinct
-        ];
-        let (keep, skip) = dedup_attach_targets(&targets);
-        assert_eq!(keep, vec![0, 1, 3, 5]);
-        assert_eq!(skip, vec![2, 4]);
     }
 }

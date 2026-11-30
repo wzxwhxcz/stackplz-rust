@@ -227,6 +227,81 @@ fn renumber_probe_points(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) {
     }
 }
 
+/// FIX1 R-N3A3: cross-probe dedup. Resolves every hook point to its final
+/// attach target (same resolution as the module's attach loop) and drops later
+/// duplicates across ALL probes — the old attach-loop dedup could only see
+/// duplicates within a single probe. First-seen wins. When a main point is
+/// dropped, its exit companion (keyed by `enter_key`, same probe) is dropped
+/// with it, so a lone non-zero `enter_key` never survives.
+fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> Result<()> {
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    for (probe, points) in probes.iter_mut() {
+        let (attach_path, attach_base) = if probe.non_elf_offset > 0 {
+            (probe.real_file_path.clone(), probe.non_elf_offset)
+        } else {
+            (probe.library.clone(), 0)
+        };
+        // Pass 1: resolve every point to its final attach target and mark the
+        // later duplicates. A dropped main records its `enter_key` so its exit
+        // companion is dropped too (companions copy the main's key).
+        let mut targets = Vec::with_capacity(points.len());
+        let mut duplicate = vec![false; points.len()];
+        let mut dropped_main_keys: HashSet<u32> = HashSet::new();
+        for (i, point) in points.iter().enumerate() {
+            let file_offset = if !point.symbol.is_empty() {
+                let elf_bytes = std::fs::read(&probe.library)?;
+                crate::ebpf::bpf_common::resolve_symbol_offset(&elf_bytes, &point.symbol)?
+                    + point.offset
+            } else {
+                point.offset
+            };
+            let target = (attach_path.clone(), file_offset + attach_base);
+            if !seen.insert(target.clone()) {
+                duplicate[i] = true;
+                if point.exit_offset != 0 {
+                    dropped_main_keys.insert(point.enter_key);
+                }
+            }
+            targets.push(target);
+        }
+        // Pass 2: drop duplicates and companions of dropped mains. The warning
+        // names the dropped point (args / signal), not just the address.
+        let mut kept = Vec::with_capacity(points.len());
+        for (i, point) in points.drain(..).enumerate() {
+            let drop_as_dup = duplicate[i];
+            let drop_as_companion = !drop_as_dup
+                && point.exit_offset == 0
+                && point.enter_key != 0
+                && dropped_main_keys.contains(&point.enter_key);
+            if drop_as_dup || drop_as_companion {
+                let (path, off) = &targets[i];
+                let args: Vec<&str> = point.point_args.iter().map(|a| a.name.as_str()).collect();
+                if drop_as_companion {
+                    eprintln!(
+                        "stack: skipping exit companion of dropped main {path} at offset 0x{off:x} \
+                         (point {:?}, args [{}], kill_signal {})",
+                        point.name,
+                        args.join(", "),
+                        point.kill_signal
+                    );
+                } else {
+                    eprintln!(
+                        "stack: skipping duplicate attach to {path} at offset 0x{off:x} \
+                         (point {:?}, args [{}], kill_signal {})",
+                        point.name,
+                        args.join(", "),
+                        point.kill_signal
+                    );
+                }
+                continue;
+            }
+            kept.push(point);
+        }
+        *points = kept;
+    }
+    Ok(())
+}
+
 /// Build the uprobe probes. Mirrors `parseConfig` / `Parse_HookPoint`.
 ///
 /// `w_points` carries the `-w/--point` points already parsed (and dispatched)
@@ -419,6 +494,16 @@ fn build_probes(
         bail!("hook nothing, plz set -w/--point or -s/--syscall or --brk");
     }
     renumber_probe_points(&mut probes);
+    // FIX1 R-N3A3: one authoritative dedup layer — cross-probe, keyed by the
+    // final attach target (the old attach-loop dedup could only see duplicates
+    // within a single probe). Runs after renumber because renumber remaps
+    // `enter_key` by original index and companion pairing depends on it.
+    dedup_cross_probe_targets(&mut probes)?;
+    // Dedup removed whole points (and their exit companions); renumber again so
+    // the surviving points keep `index == pos` (the BPF map and attach loop key
+    // by position).
+    renumber_probe_points(&mut probes);
+    probes.retain(|(_, points)| !points.is_empty());
     Ok(probes)
 }
 
@@ -826,7 +911,8 @@ mod tests {
     /// R27-S1X: a dev uprobe file that also carries a master-era `libs`
     /// key must still build its points (type-first dispatch — the `libs`
     /// branch used to take the master HookConfig path, where empty `libs`
-    /// produced zero probes and bailed).
+    /// produced zero probes and bailed). Offset points keep the empty stub
+    /// library ELF-free.
     #[test]
     fn build_probes_uprobe_with_libs_produces_probes() {
         crate::argtype::init_argtypes();
@@ -836,7 +922,7 @@ mod tests {
         let cfg = temp_cfg_path("dev-libs");
         std::fs::write(
             &cfg,
-            r#"{"type":"uprobe","libs":[],"library":"libnative-lib.so","points":[{"name":"open","params":[]}]}"#,
+            r#"{"type":"uprobe","libs":[],"library":"libnative-lib.so","points":[{"name":"0x20","params":[]}]}"#,
         )
         .unwrap();
         let target = TargetConfig {
@@ -845,14 +931,16 @@ mod tests {
         };
         let probes = build_probes(&global_with_configs(vec![cfg.clone()]), &target, None).unwrap();
         assert_eq!(probes.len(), 1, "one probe per dev point");
-        assert!(probes[0].1.iter().any(|p| p.symbol == "open"));
+        assert!(probes[0].1.iter().any(|p| p.offset == 0x20));
         std::fs::remove_file(&cfg).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Round 11 / O1: the shipped `config.json` shape (master-era `libs`,
     /// no `type` key) used to be silently skipped (`continue`) and, with no
-    /// `-w`, `run_func` answered `NothingToHook`. It now yields probes.
+    /// `-w`, `run_func` answered `NothingToHook`. It now yields probes. The
+    /// offsets (not symbols) keep the fixtures ELF-free: symbol resolution now
+    /// runs inside `build_probes` and would fail on the empty stub files.
     #[test]
     fn build_probes_master_config_loads_probes() {
         crate::argtype::init_argtypes();
@@ -863,7 +951,7 @@ mod tests {
         std::fs::write(
             &cfg,
             format!(
-                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": ["open"], "offsets": []}}, {{"symbols": ["read", "send", "recv"], "offsets": []}}]}}]}}"#,
+                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x10", "0x20", "0x30", "0x40"]}}]}}]}}"#,
                 serde_json::to_string(&dir.to_string_lossy()).unwrap()
             ),
         )
@@ -871,7 +959,7 @@ mod tests {
         let global = global_with_configs(vec![cfg.clone()]);
         assert!(has_uprobe_config(&global).unwrap());
         let probes = build_probes(&global, &TargetConfig::default(), None).unwrap();
-        let mut symbols: Vec<String> = probes
+        let mut offsets: Vec<u64> = probes
             .iter()
             .flat_map(|(probe, points)| {
                 assert!(
@@ -879,11 +967,11 @@ mod tests {
                     "unexpected library: {}",
                     probe.library
                 );
-                points.iter().map(|p| p.symbol.clone()).collect::<Vec<_>>()
+                points.iter().map(|p| p.offset).collect::<Vec<_>>()
             })
             .collect();
-        symbols.sort();
-        assert_eq!(symbols, ["open", "read", "recv", "send"]);
+        offsets.sort();
+        assert_eq!(offsets, [0x10, 0x20, 0x30, 0x40]);
         std::fs::remove_file(&cfg).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -959,21 +1047,22 @@ mod tests {
     }
 
     /// R17-C2: dedup spans the whole `libs` list keyed by resolved library —
-    /// the same library listed twice builds one probe per symbol, while the
-    /// same symbol in two different libraries still builds two.
+    /// the same library listed twice builds one probe per value, while the
+    /// same value in two different libraries still builds two. Offsets (not
+    /// symbols) keep the empty stub libraries ELF-free.
     #[test]
-    fn build_probes_master_config_dedups_symbols_per_library() {
+    fn build_probes_master_config_dedups_offsets_per_library() {
         crate::argtype::init_argtypes();
-        let dir = std::env::temp_dir().join(format!("stackplz-symdup-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("stackplz-offdup2-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("bionic")).unwrap();
         std::fs::write(dir.join("bionic/libc.so"), b"").unwrap();
         std::fs::write(dir.join("libnative-lib.so"), b"").unwrap();
 
-        let same = temp_cfg_path("symdup-same");
+        let same = temp_cfg_path("offdup2-same");
         std::fs::write(
             &same,
             format!(
-                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": ["write"], "offsets": []}}]}}, {{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": ["write"], "offsets": []}}]}}]}}"#,
+                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x20"]}}]}}, {{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x20"]}}]}}]}}"#,
                 serde_json::to_string(&dir.to_string_lossy()).unwrap()
             ),
         )
@@ -991,11 +1080,11 @@ mod tests {
         );
         std::fs::remove_file(&same).unwrap();
 
-        let diff = temp_cfg_path("symdup-diff");
+        let diff = temp_cfg_path("offdup2-diff");
         std::fs::write(
             &diff,
             format!(
-                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": ["write"], "offsets": []}}]}}, {{"library": "libnative-lib.so", "disable": false, "configs": [{{"symbols": ["write"], "offsets": []}}]}}]}}"#,
+                r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x20"]}}]}}, {{"library": "libnative-lib.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x20"]}}]}}]}}"#,
                 serde_json::to_string(&dir.to_string_lossy()).unwrap()
             ),
         )
@@ -1009,7 +1098,7 @@ mod tests {
         assert_eq!(
             probes.len(),
             2,
-            "same symbol in different libraries builds two probes"
+            "same value in different libraries builds two probes"
         );
         std::fs::remove_file(&diff).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1019,7 +1108,8 @@ mod tests {
     /// (`tests/config_uprobe_test_symbol.json` shape) parses through the `-c`
     /// path and the per-point `signal` reaches `UprobeArgs.kill_signal`
     /// (SIGSTOP → 19, lowercase likewise, absent → 0). Before this round the
-    /// file was rejected at the door (`unknown field 'type'`).
+    /// file was rejected at the door (`unknown field 'type'`). Offset points
+    /// keep the empty stub library ELF-free (symbols would be resolved now).
     #[test]
     fn build_probes_dev_config_wires_signal() {
         crate::argtype::init_argtypes();
@@ -1030,9 +1120,9 @@ mod tests {
         std::fs::write(
             &cfg,
             r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [
-                {"name": "_Z5func1v", "signal": "SIGSTOP", "params": []},
-                {"name": "helper", "signal": "sigstop", "params": []},
-                {"name": "plain", "params": []}
+                {"name": "0x10", "signal": "SIGSTOP", "params": []},
+                {"name": "0x20", "signal": "sigstop", "params": []},
+                {"name": "0x30", "params": []}
             ]}"#,
         )
         .unwrap();
@@ -1044,7 +1134,7 @@ mod tests {
         let probes = build_probes(&global, &target, None).unwrap();
         assert_eq!(probes.len(), 3, "one probe per dev point");
         let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
-        assert_eq!(points[0].symbol, "_Z5func1v");
+        assert_eq!(points[0].offset, 0x10);
         assert_eq!(points[0].kill_signal, 19, "SIGSTOP");
         assert_eq!(points[1].kill_signal, 19, "lowercase sigstop");
         assert_eq!(points[2].kill_signal, 0, "absent signal means none");
@@ -1058,6 +1148,8 @@ mod tests {
     /// so a dev-shaped file whose library cannot be resolved fails here.
     /// N3: zero plain hits now fall through to the APK search, so the error
     /// is Go's `FindLibInApk` message, not the old "library not found".
+    /// FIX1 R-N3-1: that message now carries the searched-dirs list
+    /// (`can not find %s in these paths`).
     #[test]
     fn build_probes_unrecognized_shape_errors() {
         let cfg = temp_cfg_path("shape");
@@ -1069,7 +1161,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("can not find x.so in any apk"),
+            format!("{err:#}").contains("can not find x.so in these paths"),
             "{err:#}"
         );
         std::fs::remove_file(&cfg).unwrap();
@@ -1654,6 +1746,7 @@ mod tests {
     /// Scenario A: a 3-point dev file produces one probe per point; each
     /// probe's single point must carry index 0 (= its position), not its file
     /// position (1/2), which used to make probes 2+ look up the wrong map key.
+    /// Offset points keep the empty stub library ELF-free.
     #[test]
     fn build_probes_renumbers_dev_points() {
         crate::argtype::init_argtypes();
@@ -1664,9 +1757,9 @@ mod tests {
         std::fs::write(
             &cfg,
             r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [
-                {"name": "func1", "params": []},
-                {"name": "func2", "params": []},
-                {"name": "func3", "params": []}
+                {"name": "0x10", "params": []},
+                {"name": "0x20", "params": []},
+                {"name": "0x30", "params": []}
             ]}"#,
         )
         .unwrap();
@@ -1692,17 +1785,18 @@ mod tests {
     /// removed); the `-w` branch renumbers them to 0..m-1 and remaps
     /// `enter_key`. Round 14 / R13-3: the stale keys here are orphans (no
     /// `exit_offset` main carries them), so they go to `0` (C pass branch),
-    /// not to `pos + 1` (C SAVE branch) as round 12 pinned.
+    /// not to `pos + 1` (C SAVE branch) as round 12 pinned. FIX1: the
+    /// points use distinct offsets so the cross-probe dedup (by final
+    /// attach target) keeps all three — the test is about renumbering.
     #[test]
     fn build_probes_renumbers_w_points_remaining() {
-        let w_points = Some((
-            resolved_lib("libtest.so"),
-            vec![
-                blank_point(1, 3, 0),
-                blank_point(4, 0, 0),
-                blank_point(7, 8, 0),
-            ],
-        ));
+        let mut p1 = blank_point(1, 3, 0);
+        p1.offset = 0x10;
+        let mut p2 = blank_point(4, 0, 0);
+        p2.offset = 0x20;
+        let mut p3 = blank_point(7, 8, 0);
+        p3.offset = 0x30;
+        let w_points = Some((resolved_lib("libtest.so"), vec![p1, p2, p3]));
         let probes =
             build_probes(&GlobalConfig::default(), &TargetConfig::default(), w_points).unwrap();
         assert_eq!(probes.len(), 1);
@@ -1715,7 +1809,7 @@ mod tests {
 
     /// R15-5 / R15-7: remaining `-w` points and `-c` dev uprobe points must
     /// merge — the `-w` branch used to return early, silently dropping every
-    /// `-c` probe.
+    /// `-c` probe. Offset points keep the empty stub libraries ELF-free.
     #[test]
     fn build_probes_merges_w_points_with_dev_config() {
         crate::argtype::init_argtypes();
@@ -1726,15 +1820,15 @@ mod tests {
         std::fs::write(
             &cfg,
             r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [
-                {"name": "func1", "params": []},
-                {"name": "func2", "params": []}
+                {"name": "0x10", "params": []},
+                {"name": "0x20", "params": []}
             ]}"#,
         )
         .unwrap();
         let lib = "libtest.so";
         let w_points = Some((
             resolved_lib(lib),
-            crate::config::point_parser::parse_hook_point(&["foo[ptr]".to_string()], lib, false)
+            crate::config::point_parser::parse_hook_point(&["0x30".to_string()], lib, false)
                 .unwrap(),
         ));
         let target = TargetConfig {
@@ -1749,7 +1843,7 @@ mod tests {
             .flat_map(|(_, points)| points.iter().map(|p| p.name.clone()))
             .collect();
         names.sort();
-        assert_eq!(names, ["foo", "func1", "func2"]);
+        assert_eq!(names, ["0x10", "0x20", "0x30"]);
         std::fs::remove_file(&cfg).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1768,7 +1862,7 @@ mod tests {
         std::fs::write(
             &cfg,
             r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [
-                {"name": "func1", "params": []}
+                {"name": "0x20", "params": []}
             ]}"#,
         )
         .unwrap();
@@ -1784,7 +1878,7 @@ mod tests {
         assert_eq!(probes.len(), 1, "only the -c probe survives");
         let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
         assert_eq!(points.len(), 1);
-        assert_eq!(points[0].name, "func1");
+        assert_eq!(points[0].offset, 0x20);
         assert!(
             points.iter().all(|p| !p.bind_syscall),
             "no resurrected bound point"
@@ -1808,15 +1902,15 @@ mod tests {
         std::fs::write(
             &cfg_a,
             r#"{"type": "uprobe", "library": "liba.so", "points": [
-                {"name": "fa1", "params": []},
-                {"name": "fa2", "params": []}
+                {"name": "0x10", "params": []},
+                {"name": "0x20", "params": []}
             ]}"#,
         )
         .unwrap();
         std::fs::write(
             &cfg_b,
             r#"{"type": "uprobe", "library": "libb.so", "points": [
-                {"name": "fb1", "params": []}
+                {"name": "0x30", "params": []}
             ]}"#,
         )
         .unwrap();
@@ -1881,12 +1975,13 @@ mod tests {
     }
 
     /// R11-1: numeric signals stay accepted in dev configs (documented
-    /// extension — same as `parse_signal_name("19") == 19`).
+    /// extension — same as `parse_signal_name("19") == 19`). Offset point
+    /// keeps the empty stub library ELF-free.
     #[test]
     fn build_probes_dev_config_numeric_signal() {
         let probes = build_dev_probes(
             "dev-sig-num",
-            r#"[{"name": "sym", "signal": "19", "params": []}]"#,
+            r#"[{"name": "0x40", "signal": "19", "params": []}]"#,
         )
         .unwrap();
         let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
@@ -1895,33 +1990,38 @@ mod tests {
 
     /// R11-2: uppercase `0X…` is a symbol, never an offset (policy: only
     /// lowercase `0x` marks an offset; Go's `HasPrefix(..., "0x")` behaves the
-    /// same).
+    /// same). Direct unit check (a symbol point would need a real ELF to
+    /// resolve, so we assert the parse shape without touching build_probes).
     #[test]
     fn build_probes_dev_config_uppercase_0x_is_symbol() {
-        let probes = build_dev_probes("dev-0X", r#"[{"name": "0X10", "params": []}]"#).unwrap();
-        assert_eq!(probes.len(), 1);
-        let (probe, points) = &probes[0];
-        assert_eq!(probe.symbol, "0X10");
-        assert_eq!(probe.offset, 0);
-        assert_eq!(points[0].symbol, "0X10");
-        assert_eq!(points[0].offset, 0);
+        crate::argtype::init_argtypes();
+        let point = PointConfig {
+            name: "0X10".to_string(),
+            signal: String::new(),
+            params: Vec::new(),
+        };
+        let ua = dev_point_to_uprobe_args(&resolved_lib("libnative-lib.so"), 0, &point).unwrap();
+        assert_eq!(ua.symbol, "0X10");
+        assert_eq!(ua.offset, 0);
     }
 
-    /// R12-2: a two-segment dev name `symbol+0xoffset` loads through the full
-    /// dev-file path (the old code copied both into a `ProbeConfig` and
-    /// `check()` rejected the pair with "set symbol or offset, not both").
-    /// The point keeps both attach attributes; the probe is a library-level
-    /// carrier like `-w`.
+    /// R12-2: a two-segment dev name `symbol+0xoffset` parses to a point that
+    /// keeps both attach attributes (the old code copied both into a
+    /// `ProbeConfig` and `check()` rejected the pair with "set symbol or
+    /// offset, not both"). Direct unit check: a symbol point would need a
+    /// real ELF to resolve, so we assert the parse shape without touching
+    /// build_probes.
     #[test]
     fn build_probes_dev_two_segment_symbol_offset_loads() {
-        let probes =
-            build_dev_probes("dev-open-off", r#"[{"name": "open+0x10", "params": []}]"#).unwrap();
-        assert_eq!(probes.len(), 1);
-        let (probe, points) = &probes[0];
-        assert_eq!(points[0].symbol, "open");
-        assert_eq!(points[0].offset, 0x10);
-        assert_eq!(probe.symbol, "", "carrier probe carries no symbol");
-        assert_eq!(probe.offset, 0, "carrier probe carries no offset");
+        crate::argtype::init_argtypes();
+        let point = PointConfig {
+            name: "open+0x10".to_string(),
+            signal: String::new(),
+            params: Vec::new(),
+        };
+        let ua = dev_point_to_uprobe_args(&resolved_lib("libnative-lib.so"), 0, &point).unwrap();
+        assert_eq!(ua.symbol, "open");
+        assert_eq!(ua.offset, 0x10);
     }
 
     /// R12-2: uppercase `0X` in a two-segment offset is rejected loudly with
@@ -2000,5 +2100,148 @@ mod tests {
         assert_eq!(probes[0].0.offset, 0x20);
         std::fs::remove_file(&cfg).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- FIX1 R-N3A3: cross-probe dedup ----
+
+    /// P1: two `-c` master config files, each attaching the same library offset,
+    /// collapse to one attach — the old attach-loop dedup could only see
+    /// duplicates within a single probe.
+    #[test]
+    fn build_probes_cross_probe_dedup_collapses_same_address() {
+        crate::argtype::init_argtypes();
+        let dir = std::env::temp_dir().join(format!("stackplz-xpdup-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bionic")).unwrap();
+        std::fs::write(dir.join("bionic/libc.so"), b"").unwrap();
+        let cfg_a = temp_cfg_path("xpdup-a");
+        let cfg_b = temp_cfg_path("xpdup-b");
+        let json = format!(
+            r#"{{"library_dirs": [{}], "libs": [{{"library": "bionic/libc.so", "disable": false, "configs": [{{"symbols": [], "offsets": ["0x20"]}}]}}]}}"#,
+            serde_json::to_string(&dir.to_string_lossy()).unwrap()
+        );
+        std::fs::write(&cfg_a, &json).unwrap();
+        std::fs::write(&cfg_b, &json).unwrap();
+        let probes = build_probes(
+            &global_with_configs(vec![cfg_a.clone(), cfg_b.clone()]),
+            &TargetConfig::default(),
+            None,
+        )
+        .unwrap();
+        let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
+        assert_eq!(
+            points.len(),
+            1,
+            "same address across two probes attaches once"
+        );
+        std::fs::remove_file(&cfg_a).unwrap();
+        std::fs::remove_file(&cfg_b).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// P1 dev shape: two same-offset points in one dev file each build their own
+    /// probe; the cross-probe dedup collapses them to one attach.
+    #[test]
+    fn build_probes_dev_config_cross_probe_dedup_same_offset() {
+        let probes = build_dev_probes(
+            "dev-xpdup",
+            r#"[{"name": "0x20", "signal": "", "params": []},
+                 {"name": "0x20", "signal": "", "params": []}]"#,
+        )
+        .unwrap();
+        let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
+        assert_eq!(
+            points.len(),
+            1,
+            "duplicate offset in dev config attaches once"
+        );
+    }
+
+    /// P1 `-w` shape: `-w` remaining points merge with a `-c` probe; a duplicate
+    /// address across the two sources attaches once.
+    #[test]
+    fn build_probes_w_points_cross_probe_dedup_same_address() {
+        crate::argtype::init_argtypes();
+        let dir = std::env::temp_dir().join(format!("stackplz-wxpdup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib = dir.join("libnative-lib.so");
+        std::fs::write(&lib, b"").unwrap();
+        // `-w` point at offset 0x20 (canonical path so it matches the dev side).
+        let lib_canon = std::fs::canonicalize(&lib)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let mut w_point = UprobeArgs::new();
+        w_point.offset = 0x20;
+        let resolved = resolved_lib(&lib_canon);
+        // `-c` dev file with the same offset.
+        let cfg = temp_cfg_path("w-xpdup");
+        std::fs::write(
+            &cfg,
+            r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [{"name": "0x20", "signal": "", "params": []}]}"#,
+        )
+        .unwrap();
+        let target = TargetConfig {
+            library_dirs: vec![dir.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        let probes = build_probes(
+            &global_with_configs(vec![cfg.clone()]),
+            &target,
+            Some((resolved, vec![w_point])),
+        )
+        .unwrap();
+        let points: Vec<&UprobeArgs> = probes.iter().flat_map(|(_, ps)| ps.iter()).collect();
+        assert_eq!(points.len(), 1, "-w and -c same address attaches once");
+        std::fs::remove_file(&cfg).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R-N3A3-2: when a main is dropped as a duplicate, its exit companion is
+    /// dropped with it — no lone non-zero `enter_key` survives.
+    #[test]
+    fn dedup_cross_probe_drops_companion_with_dropped_main() {
+        let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![
+            // First-seen main at offset 0x20.
+            (blank_probe(), vec![blank_point(0, 1, 0x20)]),
+            (
+                blank_probe(),
+                vec![
+                    blank_point(0, 5, 0x20), // duplicate main
+                    blank_point(1, 5, 0),    // its companion
+                ],
+            ),
+        ];
+        dedup_cross_probe_targets(&mut probes).unwrap();
+        assert_eq!(probes[0].1.len(), 1, "first-seen main kept");
+        assert_eq!(
+            probes[1].1.len(),
+            0,
+            "duplicate main and its companion both dropped"
+        );
+    }
+
+    /// Different libraries with the same offset are distinct attach targets —
+    /// both kept (no cross-library dedup).
+    #[test]
+    fn dedup_cross_probe_keeps_same_offset_different_libs() {
+        let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![
+            (
+                ProbeConfig {
+                    library: "/lib/liba.so".to_string(),
+                    ..blank_probe()
+                },
+                vec![blank_point(0, 0, 0)],
+            ),
+            (
+                ProbeConfig {
+                    library: "/lib/libb.so".to_string(),
+                    ..blank_probe()
+                },
+                vec![blank_point(0, 0, 0)],
+            ),
+        ];
+        dedup_cross_probe_targets(&mut probes).unwrap();
+        assert_eq!(probes[0].1.len(), 1);
+        assert_eq!(probes[1].1.len(), 1);
     }
 }

@@ -167,10 +167,10 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
         // N4: supplement lib dirs from each running process's maps
         // (`root.go:229-241`). Go also adds the pids to the whitelists; the
         // module configs rebuild their pid/uid filters from the CLI lists, so
-        // those changes would be dead.
+        // those changes would be dead. A maps read failure bails, like Go
+        // (`root.go:232-235` `return err`).
         for pid in find_pids_by_name(name) {
-            let lib_paths = find_lib_paths(pid)?;
-            for dir in lib_paths {
+            for dir in find_lib_paths(pid)? {
                 push_unique(&mut global.library_dirs, &dir);
                 push_unique(&mut target.library_dirs, &dir);
             }
@@ -188,14 +188,22 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
             // still sees all pids.
             let ps_output = run_capture("ps", &["-o", "uid=", "-p", &pid.to_string()])?;
             let uid = parse_ps_uid(&ps_output)?;
-            let package =
-                package_by_uid(uid).map_err(|e| anyhow!("can not find pkg_uid={}: {}", uid, e))?;
-            add_lib_paths(global, target, &package)?;
-            // N4: dev appends the pid's maps lib dirs after `addLibPath`
-            // (`root.go:187-195`).
-            for dir in find_lib_paths(*pid)? {
-                push_unique(&mut global.library_dirs, &dir);
-                push_unique(&mut target.library_dirs, &dir);
+            // R-N4-1: Go logs + continues when the pid has no package
+            // (`root.go:181-184`), so a missing package must not fail the
+            // run — skip this pid's `addLibPath` + maps step, like Go's
+            // `continue`. (A dead pid fails earlier at `parse_ps_uid`;
+            // Go panics there, so Rust's clean error stays.)
+            if let Ok(package) = package_by_uid(uid) {
+                add_lib_paths(global, target, &package)?;
+                // N4: dev appends the pid's maps lib dirs after `addLibPath`
+                // (`root.go:187-195`); a maps read failure bails, like Go
+                // (`root.go:188-190` `return err`).
+                for dir in find_lib_paths(*pid)? {
+                    push_unique(&mut global.library_dirs, &dir);
+                    push_unique(&mut target.library_dirs, &dir);
+                }
+            } else {
+                eprintln!("can not find package for process_pid={pid}");
             }
         }
     }
@@ -559,5 +567,19 @@ mod tests {
             Vec::<u32>::new()
         );
         assert_eq!(parse_ps_name_pids("", "com.foo"), Vec::<u32>::new());
+    }
+
+    /// R-N4-1: a live pid with no package (no `dumpsys` on host, so the
+    /// package lookup fails) warns and continues instead of failing the
+    /// run — Go logs `can not find package for process_pid=%d` + `continue`
+    /// (`root.go:181-184`). `resolve_target` must return `Ok` and still
+    /// record the pid.
+    #[test]
+    fn resolve_target_first_pid_without_package_warns_and_continues() {
+        let mut global = GlobalConfig::default();
+        let mut target = TargetConfig::default();
+        global.pid = std::process::id().to_string();
+        resolve_target(&mut global, &mut target).unwrap();
+        assert_eq!(target.pid, u64::from(std::process::id()));
     }
 }

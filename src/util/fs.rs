@@ -65,8 +65,12 @@ pub fn find_lib(library: &str, library_dirs: &[String]) -> Result<String> {
 ///   and checked for `lib/arm64-v8a/<library>` (Go searches arm64-v8a only);
 ///   the first hit is extracted next to the running binary and returned with
 ///   `real_file_path` = the APK and `non_elf_offset` = the member's data
-///   offset. No APK contains it → error `can not find <library> in any apk`.
+///   offset. No APK contains it → error `can not find <library> in these paths`
+///   with the full searched-dirs list.
 pub fn find_lib_resolved(library: &str, library_dirs: &[String]) -> Result<ResolvedLib> {
+    if library.is_empty() {
+        bail!("empty library path");
+    }
     if library.starts_with('/') {
         let p = PathBuf::from(library);
         if !p.exists() {
@@ -96,7 +100,7 @@ pub fn find_lib_resolved(library: &str, library_dirs: &[String]) -> Result<Resol
     match hits.len() {
         0 => find_in_apk(library, library_dirs),
         1 => Ok(ResolvedLib::plain(hits.remove(0))),
-        n => bail!("find {} libs with the same name", n),
+        n => bail!("find {n} libs with the same name\n\t{}", hits.join("\n\t")),
     }
 }
 
@@ -153,7 +157,11 @@ fn find_in_apk(library: &str, library_dirs: &[String]) -> Result<ResolvedLib> {
             non_elf_offset: data_offset,
         });
     }
-    bail!("can not find {} in any apk", library)
+    bail!(
+        "can not find {} in these paths\n\t{}",
+        library,
+        library_dirs.join("\n\t")
+    )
 }
 
 /// R18-C3: reduce a resolved path to its canonical form; on failure keep the
@@ -424,7 +432,8 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
-    /// N3: an APK without the library errors with Go's message.
+    /// N3: an APK without the library errors with Go's message and the full
+    /// searched-dirs list.
     #[test]
     fn find_lib_resolved_apk_without_lib_errors() {
         let pid = std::process::id();
@@ -435,10 +444,14 @@ mod tests {
         let dirs = [apk.to_string_lossy().into_owned()];
 
         let err = find_lib_resolved("libmissing.so", &dirs).unwrap_err();
+        let msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("can not find libmissing.so in any apk"),
-            "{err:#}"
+            msg.contains("can not find libmissing.so in these paths"),
+            "{msg}"
         );
+        // R-N3-1: the searched dirs must appear in the error.
+        assert!(msg.contains(&dirs[0]), "{msg}");
+        assert!(msg.contains("\n\t"), "{msg}");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -465,7 +478,29 @@ mod tests {
         ];
 
         let err = find_lib_resolved(&name, &dirs).unwrap_err();
-        assert!(format!("{err:#}").contains("find 2 libs"), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("find 2 libs"), "{msg}");
+        // R-N3-2: the deduped hit list must appear in the error.
+        let want_a = std::fs::canonicalize(a.join(&name))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let want_b = std::fs::canonicalize(b.join(&name))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(msg.contains(&want_a), "{msg}");
+        assert!(msg.contains(&want_b), "{msg}");
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// R-N3-3: an empty library name errors instead of resolving to a
+    /// directory (Go rejects it with `empty library path`). `unwrap_err`
+    /// also proves it never returns `Ok(dir)` — the pre-guard bail.
+    #[test]
+    fn find_lib_resolved_empty_library_name_errors() {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        let err = find_lib_resolved("", &[dir.to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("empty library path"), "{err:#}");
     }
 }

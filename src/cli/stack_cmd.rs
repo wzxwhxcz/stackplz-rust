@@ -227,14 +227,41 @@ fn renumber_probe_points(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) {
     }
 }
 
-/// FIX1 R-N3A3: cross-probe dedup. Resolves every hook point to its final
-/// attach target (same resolution as the module's attach loop) and drops later
-/// duplicates across ALL probes — the old attach-loop dedup could only see
-/// duplicates within a single probe. First-seen wins. When a main point is
-/// dropped, its exit companion (keyed by `enter_key`, same probe) is dropped
-/// with it, so a lone non-zero `enter_key` never survives.
+/// Hook-point role for dedup, derived from the post-renumber invariant:
+/// SAVE mains hold `enter_key == index + 1`, LOAD companions copy their main's
+/// key (never their own `index + 1`), and plain points have `enter_key == 0`.
+fn point_role(point: &UprobeArgs) -> u8 {
+    if point.enter_key == 0 {
+        0
+    } else if point.enter_key == point.index + 1 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Warning text for a skipped point (duplicate attach or exit companion of a
+/// dropped main). Pure so tests can assert the named point / args / signal.
+fn skip_warning(reason: &str, path: &str, off: u64, point: &UprobeArgs) -> String {
+    let args: Vec<&str> = point.point_args.iter().map(|a| a.name.as_str()).collect();
+    format!(
+        "stack: skipping {reason} {path} at offset 0x{off:x} \
+         (point {:?}, args [{}], kill_signal {})",
+        point.name,
+        args.join(", "),
+        point.kill_signal
+    )
+}
+
+/// FIX2 R-FIX1-1/3: the dedup key carries the hook-point role. A SAVE main
+/// and a LOAD companion at the same address are different operations, not
+/// duplicates. Companions dedup among themselves by `(target, enter_key)`:
+/// the same key means the same main's exit attached twice; different keys
+/// mean different mains.
 fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> Result<()> {
-    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    const SAVE: u8 = 1;
+    const LOAD: u8 = 2;
+    let mut seen: HashSet<(String, u64, u8, u32)> = HashSet::new();
     for (probe, points) in probes.iter_mut() {
         let (attach_path, attach_base) = if probe.non_elf_offset > 0 {
             (probe.real_file_path.clone(), probe.non_elf_offset)
@@ -255,14 +282,21 @@ fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> R
             } else {
                 point.offset
             };
-            let target = (attach_path.clone(), file_offset + attach_base);
-            if !seen.insert(target.clone()) {
+            let off = file_offset + attach_base;
+            let role = point_role(point);
+            let key = (
+                attach_path.clone(),
+                off,
+                role,
+                if role == LOAD { point.enter_key } else { 0 },
+            );
+            if !seen.insert(key) {
                 duplicate[i] = true;
-                if point.exit_offset != 0 {
+                if role == SAVE {
                     dropped_main_keys.insert(point.enter_key);
                 }
             }
-            targets.push(target);
+            targets.push((attach_path.clone(), off));
         }
         // Pass 2: drop duplicates and companions of dropped mains. The warning
         // names the dropped point (args / signal), not just the address.
@@ -270,29 +304,16 @@ fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> R
         for (i, point) in points.drain(..).enumerate() {
             let drop_as_dup = duplicate[i];
             let drop_as_companion = !drop_as_dup
-                && point.exit_offset == 0
-                && point.enter_key != 0
+                && point_role(&point) == LOAD
                 && dropped_main_keys.contains(&point.enter_key);
             if drop_as_dup || drop_as_companion {
                 let (path, off) = &targets[i];
-                let args: Vec<&str> = point.point_args.iter().map(|a| a.name.as_str()).collect();
-                if drop_as_companion {
-                    eprintln!(
-                        "stack: skipping exit companion of dropped main {path} at offset 0x{off:x} \
-                         (point {:?}, args [{}], kill_signal {})",
-                        point.name,
-                        args.join(", "),
-                        point.kill_signal
-                    );
+                let reason = if drop_as_companion {
+                    "exit companion of dropped main"
                 } else {
-                    eprintln!(
-                        "stack: skipping duplicate attach to {path} at offset 0x{off:x} \
-                         (point {:?}, args [{}], kill_signal {})",
-                        point.name,
-                        args.join(", "),
-                        point.kill_signal
-                    );
-                }
+                    "duplicate attach to"
+                };
+                eprintln!("{}", skip_warning(reason, path, *off, &point));
                 continue;
             }
             kept.push(point);
@@ -372,11 +393,9 @@ fn build_probes(
             hook_cfg
                 .library_dirs
                 .extend(target.library_dirs.iter().cloned());
-            // R17-C2: dedup keys span the whole `libs` list and carry the
-            // resolved library — a repeated `library` entry cannot rebuild
-            // probes, while same-named symbols in different libraries survive.
-            let mut seen_symbols: HashSet<(String, String)> = HashSet::new();
-            let mut seen_offsets: HashSet<(String, u64)> = HashSet::new();
+            // FIX2 R-FIX1-4: no form-layer dedup here — duplicates flow to the
+            // cross-probe dedup below, which warns like any other duplicate.
+            // A silent drop inside one `libs` file is now impossible.
             for lib_hook in &hook_cfg.libs {
                 if lib_hook.disable {
                     if global.debug {
@@ -391,9 +410,7 @@ fn build_probes(
                         let symbol = symbol.trim();
                         // R17-C1/C2: dedup by resolved library + value, not by
                         // the raw string (`0xAB` vs `0xab`, `0x10` vs `0x010`).
-                        if symbol.is_empty()
-                            || !seen_symbols.insert((library.clone(), symbol.to_string()))
-                        {
+                        if symbol.is_empty() {
                             continue;
                         }
                         let mut probe = ProbeConfig {
@@ -422,9 +439,6 @@ fn build_probes(
                             bail!("offset {offset} must start with 0x");
                         }
                         let off = hex2int(offset);
-                        if !seen_offsets.insert((library.clone(), off)) {
-                            continue;
-                        }
                         let mut probe = ProbeConfig {
                             sconfig: sconfig.clone(),
                             lib_name: String::new(),
@@ -810,6 +824,7 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PointArg;
 
     fn temp_cfg_path(tag: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
@@ -2196,18 +2211,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// R-N3A3-2: when a main is dropped as a duplicate, its exit companion is
-    /// dropped with it — no lone non-zero `enter_key` survives.
+    /// R-N3A3-2 / FIX2 R-FIX1-2: when a SAVE main is dropped as a duplicate,
+    /// its exit companion (LOAD, same `enter_key`) is dropped with it. The
+    /// companion sits at a *different* attach target (0x30) than the dropped
+    /// main (0x20), so it can only be dropped by the key pairing — never by a
+    /// pass-1 target collision.
     #[test]
     fn dedup_cross_probe_drops_companion_with_dropped_main() {
         let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![
-            // First-seen main at offset 0x20.
+            // First-seen SAVE main at offset 0x20.
             (blank_probe(), vec![blank_point(0, 1, 0x20)]),
             (
                 blank_probe(),
                 vec![
-                    blank_point(0, 5, 0x20), // duplicate main
-                    blank_point(1, 5, 0),    // its companion
+                    // Duplicate SAVE main at the same address/role.
+                    blank_point(0, 1, 0x20),
+                    // Its exit companion: LOAD, same enter_key, different target.
+                    UprobeArgs {
+                        offset: 0x30,
+                        name: "exit0".to_string(),
+                        ..blank_point(1, 1, 0)
+                    },
                 ],
             ),
         ];
@@ -2218,6 +2242,105 @@ mod tests {
             0,
             "duplicate main and its companion both dropped"
         );
+    }
+
+    /// FIX2 R-FIX1-1: a SAVE main and a LOAD companion at the same address are
+    /// different operations, not duplicates — both survive. (Both points carry
+    /// an explicit `offset: 0x20`: `blank_point` leaves `offset` at Default 0,
+    /// so a bare `blank_point(0, 1, 0x20)` would sit at target 0 and this test
+    /// would pass vacuously without exercising dedup at all.)
+    #[test]
+    fn dedup_cross_probe_keeps_save_main_and_load_companion_same_address() {
+        let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![
+            (
+                blank_probe(),
+                vec![UprobeArgs {
+                    offset: 0x20,
+                    ..blank_point(0, 1, 0x20)
+                }],
+            ),
+            (
+                blank_probe(),
+                vec![UprobeArgs {
+                    offset: 0x20,
+                    ..blank_point(0, 5, 0)
+                }],
+            ),
+        ];
+        dedup_cross_probe_targets(&mut probes).unwrap();
+        assert_eq!(probes[0].1.len(), 1, "SAVE main kept");
+        assert_eq!(probes[1].1.len(), 1, "LOAD companion kept");
+    }
+
+    /// FIX2 R-FIX1-1: two SAVE mains at the same address are a real duplicate —
+    /// the later one is dropped (existing behaviour preserved).
+    #[test]
+    fn dedup_cross_probe_drops_second_save_same_address() {
+        let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![
+            (blank_probe(), vec![blank_point(0, 1, 0x20)]),
+            (blank_probe(), vec![blank_point(0, 1, 0x20)]),
+        ];
+        dedup_cross_probe_targets(&mut probes).unwrap();
+        assert_eq!(probes[0].1.len(), 1, "first SAVE kept");
+        assert_eq!(probes[1].1.len(), 0, "second SAVE dropped");
+    }
+
+    /// FIX2 R-FIX1-1: LOAD companions dedup among themselves by `enter_key` —
+    /// the same key twice collapses to one, different keys (different mains)
+    /// both survive.
+    #[test]
+    fn dedup_cross_probe_drops_identical_load_companions_keeps_distinct() {
+        let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = vec![(
+            blank_probe(),
+            vec![
+                UprobeArgs {
+                    offset: 0x20,
+                    ..blank_point(1, 5, 0)
+                },
+                UprobeArgs {
+                    offset: 0x20,
+                    ..blank_point(1, 7, 0)
+                },
+                UprobeArgs {
+                    offset: 0x20,
+                    ..blank_point(1, 5, 0)
+                },
+            ],
+        )];
+        dedup_cross_probe_targets(&mut probes).unwrap();
+        assert_eq!(
+            probes[0].1.len(),
+            2,
+            "same key collapses, different keys kept"
+        );
+    }
+
+    /// FIX2 R-FIX1-5: the skip warning is a pure function that names the
+    /// dropped point, its args, and its kill_signal — both paths (duplicate
+    /// attach and exit companion) carry the same details.
+    #[test]
+    fn skip_warning_names_point_args_and_signal() {
+        let mut point = blank_point(0, 1, 0x20);
+        point.name = "memcpy_enter".to_string();
+        point.point_args.push(PointArg::new_uprobe("arg_0", 0, 0));
+        point.point_args.push(PointArg::new_uprobe("arg_1", 0, 1));
+        point.kill_signal = 9;
+
+        let dup = skip_warning("duplicate attach to", "/lib/libc.so", 0x20, &point);
+        assert!(dup.contains("memcpy_enter"), "{dup}");
+        assert!(dup.contains("arg_0, arg_1"), "{dup}");
+        assert!(dup.contains("kill_signal 9"), "{dup}");
+
+        let comp = skip_warning(
+            "exit companion of dropped main",
+            "/lib/libc.so",
+            0x30,
+            &point,
+        );
+        assert!(comp.contains("exit companion of dropped main"), "{comp}");
+        assert!(comp.contains("memcpy_enter"), "{comp}");
+        assert!(comp.contains("arg_0, arg_1"), "{comp}");
+        assert!(comp.contains("kill_signal 9"), "{comp}");
     }
 
     /// Different libraries with the same offset are distinct attach targets —

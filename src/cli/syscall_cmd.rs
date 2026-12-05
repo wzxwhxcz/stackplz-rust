@@ -97,9 +97,26 @@ pub fn build_config(
     // reads the same `mconf` fields, so the syscall module gets the same lists
     // as the stack module (report W4/W5/W8/W17).
     let filters = crate::config::ResolvedFilters::from_globals(global)?;
-    conf.uid_whitelist = filters.uid_whitelist;
+    // FIX3 item 2: the target's merged whitelists (CLI `-p`/`-u` + `-n`-resolved
+    // pids/uids) feed the maps — dev mutates the same `mconfig` lists in the package
+    // loop (`root.go:243-246`) and every module reads them (`config_module.go:InitCommonConfig`).
+    // Union with the parsed CLI lists so a `TargetConfig::default()` in tests still
+    // carries the CLI filters.
+    let mut uid_whitelist = filters.uid_whitelist;
+    for uid in &target.uid_whitelist {
+        if !uid_whitelist.contains(uid) {
+            uid_whitelist.push(*uid);
+        }
+    }
+    let mut pid_whitelist = filters.pid_whitelist;
+    for pid in &target.pid_whitelist {
+        if !pid_whitelist.contains(pid) {
+            pid_whitelist.push(*pid);
+        }
+    }
+    conf.uid_whitelist = uid_whitelist;
     conf.uid_blacklist = filters.uid_blacklist;
-    conf.pid_whitelist = filters.pid_whitelist;
+    conf.pid_whitelist = pid_whitelist;
     conf.pid_blacklist = filters.pid_blacklist;
     conf.tid_whitelist = filters.tid_whitelist;
     conf.tid_blacklist = filters.tid_blacklist.all.clone();

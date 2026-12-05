@@ -67,12 +67,29 @@ pub fn has_uprobe_config(global: &GlobalConfig) -> Result<bool> {
 /// (`config_module.go:InitCommonConfig`, `GetCommonFilter`).
 pub fn build_stack_config(global: &GlobalConfig, target: &TargetConfig) -> Result<StackConfig> {
     let filters = crate::config::ResolvedFilters::from_globals(global)?;
+    // FIX3 item 2: the target's merged whitelists (CLI `-p`/`-u` + `-n`-resolved
+    // pids/uids) feed the maps — dev mutates the same `mconfig` lists in the
+    // package loop (`root.go:243-246`) and every module reads them
+    // (`config_module.go:InitCommonConfig`). Union with the parsed CLI lists so a
+    // `TargetConfig::default()` in tests still carries the CLI filters.
+    let mut uid_whitelist = filters.uid_whitelist;
+    for uid in &target.uid_whitelist {
+        if !uid_whitelist.contains(uid) {
+            uid_whitelist.push(*uid);
+        }
+    }
+    let mut pid_whitelist = filters.pid_whitelist;
+    for pid in &target.pid_whitelist {
+        if !pid_whitelist.contains(pid) {
+            pid_whitelist.push(*pid);
+        }
+    }
     let conf = StackConfig {
         full_tname: global.full_tname,
         buffer_mb: global.buffer,
-        uid_whitelist: filters.uid_whitelist,
+        uid_whitelist,
         uid_blacklist: filters.uid_blacklist,
-        pid_whitelist: filters.pid_whitelist,
+        pid_whitelist,
         pid_blacklist: filters.pid_blacklist,
         tid_whitelist: filters.tid_whitelist,
         tid_blacklist: filters.tid_blacklist.all.clone(),

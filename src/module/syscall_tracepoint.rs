@@ -632,8 +632,10 @@ fn poll_until_shutdown<T, E>(
     logger.println(&format!("{NAME}: shutting down"));
     // Round 14 / R13-1: the shutdown summary carries the module tag like
     // the line above (round 12 / R12-1 only fixed the setup lines).
+    // FIX3 F2: Go prints the closing summary bare (`imodule.go:294-298`:
+    // `logger.Printf("TotalLost => %d\n", ...)`), no module-name prefix.
     logger.println(&format!(
-        "{NAME}: TotalLost => {}",
+        "TotalLost => {}",
         lost_total.load(Ordering::Relaxed)
     ));
 }
@@ -700,7 +702,7 @@ mod tests {
     /// logger and the path to read back; the caller removes the file.
     /// `tag` must be unique per test (tests run in parallel in one process).
     fn capturing_logger(tag: &str) -> (crate::logger::Logger, std::path::PathBuf) {
-        let logger = crate::logger::Logger::new("", false);
+        let logger = crate::logger::Logger::new("");
         let file_name = format!("stackplz-test-{tag}-{}.log", std::process::id());
         let dir = std::env::temp_dir();
         logger
@@ -807,7 +809,7 @@ mod tests {
     /// what changed, not the loop itself.)
     #[test]
     fn poll_failure_propagates_as_module_error() {
-        let logger = crate::logger::Logger::new("", false);
+        let logger = crate::logger::Logger::new("");
         assert!(!crate::cli::interrupted(), "Ctrl-C must be clear in tests");
         let err = poll_loop(
             || Err::<(), FakePollError>(FakePollError),

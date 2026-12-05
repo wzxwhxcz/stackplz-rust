@@ -18,17 +18,18 @@
 //! Flags removed in this round (they had no consumer and no implementation to
 //! hook them to — see DONE.md §W10):
 //! `--prepare`, `--nr`, `--no-tids`, `--symbol`, `--offset`, `--library`,
-//! `--maxop`, `--jstack`, `--mstack`, `--getoff`, `--dumpret`, `--rpc`,
-//! `--rpc-path`, `--brk`, `--brk-pid`, `--brk-lib`, `--brk-len`, `--dump`,
-//! `--parse`, `--showpc`, `--showtime`, `--showuid`, `--btf`.
+//! `--maxop`, `--jstack`, `--mstack`, `--rpc`, `--rpc-path`, `--brk`,
+//! `--brk-pid`, `--brk-lib`, `--brk-len`, `--dump`, `--parse`, `--btf`.
 //!
-//! Round 8 removed `--json/-j`, `--color` and `--reg` (review G1/G2/G4)
-//! for the same reason: they were accepted and forwarded but nobody read them.
+//! FIX3 F3: the nine Go-declared output flags are restored (parse side):
+//! `--showtime`, `--showuid`, `--regs`, `--reg`, `--getoff`, `--json/-j`,
+//! `--color`, `--showpc`, `--dumpret` (`root.go:651-670`). They parse here;
+//! the wire (`config/global.rs`) and render (`event/render.rs`) sites live
+//! outside the FIX3-B file scope and are reported to the coordinator.
 //!
-//! `--stack`, `--regs` and `--stack-size` were also removed (review F4): the
-//! eBPF side never emits `UnwindBuf` stack data, so the native unwinder
-//! (`event::parse_stack`) has no production caller. Accepting the flags made
-//! them silently do nothing; they are rejected now instead.
+//! `--stack` and `--stack-size` stay removed (review F4): the eBPF side
+//! never emits `UnwindBuf` stack data, so the native unwinder
+//! (`event::parse_stack`) has no production caller.
 
 use clap::Parser;
 
@@ -133,12 +134,53 @@ pub struct Cli {
     #[arg(short = 'c', long = "config", value_name = "FILE")]
     pub config: Vec<String>,
 
-    // ---- stack output flags (root.go:646-652) ----------------------------
-    // `--stack`, `--regs` and `--stack-size` are not accepted: the unwinder has
-    // no production caller (review F4, see the module doc above).
+    // ---- output flags (root.go:646-652, 651-671) ------------------------
+    // FIX3 F3: the nine Go-declared output flags are restored on the parse
+    // side (--showtime/--showuid/--regs/--reg/--getoff/--json/-j/--color/
+    // --showpc/--dumpret). Their wire (config/global.rs) and render
+    // (event/render.rs) sites are outside the FIX3-B file scope; reported to
+    // the coordinator.
+    // `--stack` and `--stack-size` stay removed: the unwinder has no
+    // production caller (review F4, see the module doc above).
     /// dump buffer as hex
     #[arg(long, default_value_t = false)]
     pub dumphex: bool,
+
+    /// show origin pc register value (`root.go:669`)
+    #[arg(long, default_value_t = false)]
+    pub showpc: bool,
+
+    /// show event boot time info (`root.go:670`)
+    #[arg(long, default_value_t = false)]
+    pub showtime: bool,
+
+    /// show process uid info (`root.go:671`)
+    #[arg(long, default_value_t = false)]
+    pub showuid: bool,
+
+    /// show regs (`root.go:651`)
+    #[arg(long, default_value_t = false)]
+    pub regs: bool,
+
+    /// get the offset of reg (`root.go:666`)
+    #[arg(long, default_value = "")]
+    pub reg: String,
+
+    /// try get pc and lr offset (`root.go:652`)
+    #[arg(long, default_value_t = false)]
+    pub getoff: bool,
+
+    /// log event as json format (`root.go:657`)
+    #[arg(short = 'j', long, default_value_t = false)]
+    pub json: bool,
+
+    /// enable color for log file (`root.go:656`)
+    #[arg(long, default_value_t = false)]
+    pub color: bool,
+
+    /// dump ret offset for symbol (`root.go:667`)
+    #[arg(long, default_value_t = false)]
+    pub dumpret: bool,
 
     // ---- logging (root.go:653-658) --------------------------------------
     /// enable debug logging
@@ -270,20 +312,11 @@ mod tests {
             "--maxop",
             "--jstack",
             "--mstack",
-            "--getoff",
-            "--dumpret",
             "--rpc",
             "--brk",
             "--dump",
             "--parse",
             "--btf",
-            "--showpc",
-            "--showtime",
-            "--showuid",
-            "--json",
-            "-j",
-            "--color",
-            "--reg",
         ] {
             assert!(
                 Cli::try_parse_from(["stackplz", flag, "x"]).is_err()

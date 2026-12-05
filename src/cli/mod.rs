@@ -85,13 +85,18 @@ pub fn start() -> i32 {
     // usage errors so the class matches Go's panic path).
     let cli = Cli::parse();
 
+    // One shared Logger for the whole run (FIX3 F5): diagnostics and the
+    // `start N modules` banner go through it, so `--quiet`/`-o`/`--out`
+    // apply everywhere Go's configured logger applies (`root.go:40,417`).
+    let logger = Arc::new(crate::logger::Logger::new(""));
+
     // Kernel BPF capability check (dev `root.go:109-113`) is skippable with
     // `--nocheck`. It used to run unconditionally in `main.rs` and the flag did
     // nothing (report W15).
     if !cli.nocheck {
         #[cfg(target_os = "linux")]
         if let Err(e) = crate::ebpf::is_enable_bpf() {
-            eprintln!("CheckKernelConfig failed, error:{e}");
+            logger.println(&format!("CheckKernelConfig failed, error:{e}"));
             return EXIT_USAGE;
         }
     }
@@ -100,21 +105,34 @@ pub fn start() -> i32 {
     let mut target = TargetConfig::default();
 
     if let Err(e) = root::persistent_pre_run(&mut global, &mut target) {
-        eprintln!("Error: {e}");
+        logger.println(&format!("Error: {e}"));
         return EXIT_USAGE;
     }
 
-    match run_func(&global, &target) {
+    // Open the `-o/--out` file once `exec_path` is known (populated by
+    // `persistent_pre_run`); the module runner reuses this logger.
+    if !global.log_file.is_empty() {
+        if let Err(e) = logger.set_out_file(&global.exec_path, &global.log_file, global.quiet) {
+            logger.println(&format!("failed to open log file: {e:#}"));
+            return EXIT_RUNTIME;
+        }
+    }
+
+    match run_func(&global, &target, &logger) {
         Ok(()) => EXIT_OK,
         Err(error) => {
-            eprintln!("{}", error.message());
+            logger.println(&error.message());
             error.exit_code()
         }
     }
 }
 
 /// `runFunc` (`root.go:373-455`): pick the module(s), start them, wait.
-fn run_func(global: &GlobalConfig, target: &TargetConfig) -> Result<(), RunError> {
+fn run_func(
+    global: &GlobalConfig,
+    target: &TargetConfig,
+    logger: &Arc<crate::logger::Logger>,
+) -> Result<(), RunError> {
     // The `-w` parse resolves argument types, so the registry must be up
     // before anything parses points (`stack_cmd::run` repeats the call; the
     // OnceLock makes the second one a no-op).
@@ -158,7 +176,15 @@ fn run_func(global: &GlobalConfig, target: &TargetConfig) -> Result<(), RunError
         return Err(RunError::NothingToHook);
     }
 
-    run_modules(modules, global, target, table, selection, dispatch.w_points)
+    run_modules(
+        modules,
+        global,
+        target,
+        table,
+        selection,
+        dispatch.w_points,
+        logger,
+    )
 }
 
 /// Outcome of `dispatch_w_points` (round 11 / P1): the `-w` points that
@@ -538,15 +564,9 @@ fn run_modules(
     table: crate::config::SyscallPointTable,
     selection: crate::config::SyscallSelection,
     w_points: Option<(crate::util::ResolvedLib, Vec<crate::config::UprobeArgs>)>,
+    logger: &Arc<crate::logger::Logger>,
 ) -> Result<(), RunError> {
     install_signal_handler();
-
-    let logger = Arc::new(crate::logger::Logger::new("", true));
-    if !global.log_file.is_empty() {
-        logger
-            .set_out_file(&global.exec_path, &global.log_file, global.quiet)
-            .map_err(|e| RunError::Module(format!("failed to open log file: {e:#}")))?;
-    }
     let resume = Arc::new(crate::signal::ConsoleResume::new());
 
     let (tx, rx) = mpsc::channel::<(String, Option<String>)>();
@@ -578,7 +598,7 @@ fn run_modules(
     // A clone owned by this frame: each loop iteration shadows `logger` with
     // a clone that moves into the closure, so the spawn-error arm could not
     // read `logger` after a failed spawn (use-of-moved-value).
-    let warn_logger = Arc::clone(&logger);
+    let warn_logger = Arc::clone(logger);
     for kind in modules {
         let tx = tx.clone();
         let global = global.clone();
@@ -586,7 +606,7 @@ fn run_modules(
         let table = table.clone();
         let selection = selection.clone();
         let w_points = w_points.clone();
-        let logger = Arc::clone(&logger);
+        let logger = Arc::clone(logger);
         let resume = Arc::clone(&resume);
         let name = kind.name();
         match std::thread::Builder::new()
@@ -638,8 +658,9 @@ fn run_modules(
     // One stdin reader feeding every module's SignalManager (R11-5).
     crate::signal::spawn_console_resume(resume);
 
-    // `start N modules` banner (dev `root.go:417`).
-    println!("start {module_count} modules");
+    // `start N modules` banner (dev `root.go:417`). FIX3 F5: routed through
+    // the shared Logger so `--quiet`/`-o`/`--out` apply.
+    logger.println(&format!("start {module_count} modules"));
 
     // Round 14 / R13-2: the dropped-lines warning is presented exactly once
     // here, after the wait loop, for the whole process. Each module's `run()`
@@ -654,7 +675,7 @@ fn run_modules(
     // lines count (and the shutdown summaries) are final — see the path-by-
     // path argument at the `handles` collection above.
     outcome = finalize_module_outcome(outcome, handles);
-    print_dropped_lines_warning(&logger);
+    print_dropped_lines_warning(logger);
     outcome
 }
 
@@ -663,7 +684,9 @@ fn run_modules(
 /// failure, or spawn failure. The count is only final after the join.
 fn print_dropped_lines_warning(logger: &crate::logger::Logger) {
     if let Some(warning) = crate::logger::Logger::dropped_lines_warning(logger.failed_lines()) {
-        eprintln!("{warning}");
+        // FIX3 F5: keep the warning on the Logger path so `--quiet`/`-o`/
+        // `--out` apply to it too.
+        logger.println(&warning);
     }
 }
 

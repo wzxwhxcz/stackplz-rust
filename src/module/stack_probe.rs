@@ -374,8 +374,10 @@ impl StackProbeModule {
         logger.println(&format!("{NAME}\tshutting down"));
         // Round 14 / R13-1: the shutdown summary carries the module tag like
         // the line above (round 12 / R12-1 only fixed the 11 setup lines).
+        // FIX3 F2: Go prints the closing summary bare (`imodule.go:294-298`:
+        // `logger.Printf("TotalLost => %d\n", ...)`), no module-name prefix.
         logger.println(&format!(
-            "{NAME}\tTotalLost => {}",
+            "TotalLost => {}",
             lost_total.load(Ordering::Relaxed)
         ));
         drop(links);

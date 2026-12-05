@@ -31,12 +31,12 @@
 BPF_PERCPU_ARRAY(bufs, buf_t, MAX_BUFFERS);                        // percpu global buffer variables
 BPF_PERF_OUTPUT(events, 1024);      // events submission
 BPF_HASH(ctx_regs_map, u64, ctx_regs_t, 1024); // persist args between function entry and return
-BPF_HASH(child_parent_map, u32, u32, 512);
+BPF_HASH(child_parent_map, u32, u32, 1024); // CLI cap; fill errors signal via bpf_printk (never evict: LRU would silently untrace descendants)
 BPF_HASH(common_filter, u32, common_filter_t, 1);
 
 // 对于这同一类的map 即key和value都是u32 可以给它们分配一个偏移
 // 这样它们会在不同范围而不会干扰 那么好几个map就可以简化到一个了
-BPF_HASH(common_list, u32, u32, 1024);
+BPF_HASH(common_list, u32, u32, 8192); // 8×1024: 8 writable segments (6 uid/pid/tid + 2 SYS), worst legal surface ≈ 7k
 
 BPF_HASH(thread_filter, thread_name_t, u32, 40);
 BPF_HASH(arg_filter, u64, arg_filter_t, 40);

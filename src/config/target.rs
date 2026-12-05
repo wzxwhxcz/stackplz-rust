@@ -26,6 +26,12 @@ pub struct TargetConfig {
     pub trace_uid_group: u32,
     /// `-n` values that are package names (everything that is not a uid group).
     pub package_names: Vec<String>,
+    /// Effective attach whitelists: the CLI `-p`/`-u` lists plus the pids/
+    /// uids resolved from `-n <pkg>` (dev `root.go:243-248`). Both module
+    /// consumers (`stack_cmd`, `syscall_cmd`) read these so the resolved
+    /// package set actually reaches the BPF maps.
+    pub pid_whitelist: Vec<u32>,
+    pub uid_whitelist: Vec<u32>,
     /// Library search directories discovered via `legacyNativeLibraryDir/arm64`,
     /// plus any appended from the JSON hook config (`library_dirs`).
     pub library_dirs: Vec<String>,

@@ -969,20 +969,22 @@ fn common_filter_c_layout_matches_the_rust_contract() {
     );
 }
 
-// ---- 12 IDENTICAL C files: upstream hash lock -----------------------------
+// ---- 11 IDENTICAL C files: upstream hash lock -----------------------------
 
-/// `(path relative to ebpf/, sha256 hex)` for the 12 eBPF C sources that are
+/// `(path relative to ebpf/, sha256 hex)` for the 11 eBPF C sources that are
 /// byte-identical to upstream dev `62fc9e8` (report §1.1).
 ///
-/// The other 7 files (`common/arch.h`, `common/consts.h`,
-/// `common/filtering.h`, `common/task.h`, `stack.c`, `syscall.c`, `types.h`)
-/// carry the two earlier intentional fix rounds plus the `arch.h`
-/// dead-macro cleanup, so they are deliberately absent here: a value that
+/// The other 8 files (`common/arch.h`, `common/consts.h`,
+/// `common/filtering.h`, `common/task.h`, `maps.h`, `stack.c`, `syscall.c`,
+/// `types.h`) carry the two earlier intentional fix rounds plus the `arch.h`
+/// dead-macro cleanup plus the FIX3 `maps.h` bumps (items 5+6:
+/// `child_parent_map` 512→1024 + overflow signal, `common_list` 1024→8192),
+/// so they are deliberately absent here: a value that
 /// starts matching upstream again means a fix was rolled back.
 ///
 /// Before this lock only `common/context.h` was ever read by a test (report
-/// §5.3): the remaining 11 IDENTICAL files had no regression protection at all.
-const IDENTICAL_EBPF_SOURCES: [(&str, &str); 12] = [
+/// §5.3): the remaining 10 IDENTICAL files had no regression protection at all.
+const IDENTICAL_EBPF_SOURCES: [(&str, &str); 11] = [
     (
         "bpf/bpf_helper_defs.h",
         "8623a80ea648cd774c87d551763800479a9d7a9ee0c577bbf076718bb554f8af",
@@ -1010,10 +1012,6 @@ const IDENTICAL_EBPF_SOURCES: [(&str, &str); 12] = [
     (
         "common/context.h",
         "ca55a7500e705600af20d02c635b2dd3013f5a9f381737b21efcffeca3cfb876",
-    ),
-    (
-        "maps.h",
-        "b709771a5d5fd077d546b6a4cb33ffdf2b361a5d383a46b5488883095fa56174",
     ),
     (
         "memory.h",
@@ -1153,8 +1151,8 @@ fn identical_ebpf_sources_match_the_upstream_hash_lock() {
         assert_eq!(
             actual, expected,
             "ebpf/{rel} no longer matches upstream dev 62fc9e8:\n  expected {expected}\n  actual   {actual}\n\
-             This file is one of the 12 IDENTICAL sources. Restore it byte-for-byte; if the \
-             change is intentional, update IDENTICAL_EBPF_SOURCES and the README 12/7 split \
+             This file is one of the 11 IDENTICAL sources. Restore it byte-for-byte; if the \
+             change is intentional, update IDENTICAL_EBPF_SOURCES and the README 11/8 split \
              together with a note in DONE.md"
         );
     }
@@ -1170,17 +1168,19 @@ fn identical_ebpf_sources_match_the_upstream_hash_lock() {
     }
     assert_eq!(
         seen.len(),
-        12,
-        "the IDENTICAL manifest must stay at 12 entries (report §1.1)"
+        11,
+        "the IDENTICAL manifest must stay at 11 entries (report §1.1; FIX3 moved maps.h to DIFFERS)"
     );
 
-    // The 7 DIFFERS files carry the two fix rounds + the arch.h cleanup. They
-    // must not be locked to upstream, and they must still exist.
-    const DIFFERS: [&str; 7] = [
+    // The 8 DIFFERS files carry the two fix rounds + the arch.h cleanup + the
+    // FIX3 maps.h bumps. They must not be locked to upstream, and they must
+    // still exist.
+    const DIFFERS: [&str; 8] = [
         "common/arch.h",
         "common/consts.h",
         "common/filtering.h",
         "common/task.h",
+        "maps.h",
         "stack.c",
         "syscall.c",
         "types.h",
@@ -1188,7 +1188,7 @@ fn identical_ebpf_sources_match_the_upstream_hash_lock() {
     for rel in DIFFERS {
         assert!(
             !seen.contains(rel),
-            "ebpf/{rel} is one of the 7 DIFFERS files (intentional deviation) and must not \
+            "ebpf/{rel} is one of the 8 DIFFERS files (intentional deviation) and must not \
              be hash-locked as IDENTICAL"
         );
         assert!(ebpf_dir().join(rel).is_file(), "ebpf/{rel} vanished");

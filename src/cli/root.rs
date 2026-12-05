@@ -17,7 +17,7 @@ use crate::assets;
 use crate::config::filter::add_filter;
 use crate::config::global::{parse_id_list, parse_name_list, GlobalConfig};
 use crate::config::{TargetConfig, MAX_TID_BLACKLIST_COUNT};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, Result};
 
 /// The tid blacklist as both the full `common_list` payload and the legacy
 /// 5-entry `filter_map` array.
@@ -125,6 +125,21 @@ pub fn persistent_pre_run(global: &mut GlobalConfig, target: &mut TargetConfig) 
 /// every other `-n` token is a package name and must resolve, otherwise the run
 /// fails — report W19: a non-existent package used to come back `Ok`.
 fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Result<()> {
+    // dev: `util.Get_PackageInfos()` reads `/data/system/packages.list` once at
+    // startup (`helper.go:152-170`) and all lookups hit that in-memory list.
+    let content = std::fs::read_to_string("/data/system/packages.list")
+        .map_err(|e| anyhow!("read /data/system/packages.list failed: {}", e))?;
+    resolve_target_inner(global, target, Some(&content))
+}
+
+/// Testable core of [`resolve_target`]: `packages_list` is `Some` with the
+/// `/data/system/packages.list` content (production passes the file contents;
+/// host tests inject a sample so no device is needed).
+fn resolve_target_inner(
+    global: &mut GlobalConfig,
+    target: &mut TargetConfig,
+    packages_list: Option<&str>,
+) -> Result<()> {
     let filters = ResolvedFilters::from_globals(global)?;
     target.tid_blacklist = filters.tid_blacklist.legacy;
     target.tid_blacklist_mask = filters.tid_blacklist.legacy_mask;
@@ -133,6 +148,43 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
     target.trace_uid_group = trace_uid_group;
     target.package_names = package_names.clone();
 
+    // The effective attach whitelists. Both module consumers read these merged
+    // lists (Go keeps one `ModuleConfig` and builds the maps from the same
+    // fields for every module — `root.go:166-175` + `config_module.go:983`).
+    target.pid_whitelist = filters.pid_whitelist.clone();
+    target.uid_whitelist = filters.uid_whitelist.clone();
+
+    let packages = parse_packages_list(packages_list.unwrap_or(""))?;
+
+    // dev `root.go:178-196`: resolve EVERY `-p` pid to its package + maps —
+    // not just the first (P1-11). The scalar `target.pid` stays first-wins
+    // for display; the attach whitelist already carried every pid and the
+    // per-pid lib-dir resolution is what the loop now completes.
+    for pid in &filters.pid_whitelist {
+        if target.pid == 0 {
+            target.pid = u64::from(*pid);
+        }
+        let ps_output = run_capture("ps", &["-o", "uid=", "-p", &pid.to_string()])?;
+        let uid = parse_ps_uid(&ps_output)?;
+        // R-N4-1: Go logs + continues when the pid has no package
+        // (`root.go:181-184`), so a missing package must not fail the
+        // run — skip this pid's `addLibPath` + maps step, like Go's
+        // `continue`. (A dead pid fails earlier at `parse_ps_uid`;
+        // Go panics there, so Rust's clean error stays.)
+        if let Some(package) = package_by_uid(uid, &packages) {
+            add_lib_paths(global, target, &package.name)?;
+            // N4: dev appends the pid's maps lib dirs after `addLibPath`
+            // (`root.go:187-195`); a maps read failure bails, like Go
+            // (`root.go:188-190` `return err`).
+            for dir in find_lib_paths(*pid)? {
+                push_unique(&mut global.library_dirs, &dir);
+                push_unique(&mut target.library_dirs, &dir);
+            }
+        } else {
+            eprintln!("can not find package for process_pid={pid}");
+        }
+    }
+
     // dev: `for _, pkg_uid := range mconfig.UidWhitelist` — resolve the package
     // for each uid, skipping the well-known ones (0/1000/2000) which have no
     // package entry (`root.go:198-207`).
@@ -140,73 +192,36 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
         if matches!(*uid, 0 | 1000 | 2000) {
             continue;
         }
-        let package =
-            package_by_uid(*uid).map_err(|e| anyhow!("can not find pkg_uid={}: {}", uid, e))?;
-        add_lib_paths(global, target, &package)?;
+        let package = package_by_uid(*uid, &packages)
+            .ok_or_else(|| anyhow!("can not find pkg_uid={}", uid))?;
+        add_lib_paths(global, target, &package.name)?;
     }
 
     // dev: `for _, pkg_name := range pkg_names` — non-group `-n` values
     // (`root.go:209-250`, the `default:` arm is `root.go:223-249`).
     for name in &package_names {
-        let info = package_by_name(name)?;
-        // dev skips packages owned by the system uid (1000): they are never added
-        // to the whitelist (`root.go:244-246`). Nothing is recorded or mutated here;
-        // the module lists are built from the CLI lists exactly as upstream does.
+        let info = package_by_name(name, &packages)?;
+        // R25-K1: display-only; the last package in `-n` wins. Filtering
+        // uses uid/pid, never this field.
         if target.uid == 0 {
             target.uid = u64::from(info.uid);
         }
-        // R25-K1: display-only; the last package in `-n` wins. Filtering
-        // uses uid/pid (first-wins above), never this field.
         target.name = name.clone();
-        if let Some(dir) = info.library_dir {
-            if !target.library_dirs.contains(&dir) {
-                target.library_dirs.push(dir);
-            }
-        }
-        add_lib_paths(global, target, name)?;
-        // N4: supplement lib dirs from each running process's maps
-        // (`root.go:229-241`). Go also adds the pids to the whitelists; the
-        // module configs rebuild their pid/uid filters from the CLI lists, so
-        // those changes would be dead. A maps read failure bails, like Go
-        // (`root.go:232-235` `return err`).
-        for pid in find_pids_by_name(name) {
-            for dir in find_lib_paths(pid)? {
+        // `root.go:229-241`: maps lib dirs from every running process of the
+        // package; a maps read failure bails, like Go (`root.go:232-235`).
+        let pids = find_pids_by_name(name);
+        for pid in &pids {
+            for dir in find_lib_paths(*pid)? {
                 push_unique(&mut global.library_dirs, &dir);
                 push_unique(&mut target.library_dirs, &dir);
             }
         }
+        // `root.go:243-248`: the package's pids join the attach whitelist and
+        // its uid joins unless it is the system uid (1000).
+        apply_package_to_whitelists(target, &info, &pids);
+        add_lib_paths(global, target, name)?;
     }
 
-    if target.pid == 0 {
-        if let Some(pid) = filters.pid_whitelist.first() {
-            target.pid = u64::from(*pid);
-            // Go resolves the first pid to its package — `FindUidByPid` via
-            // `ps -o uid= -p <pid>` (`helper.go:126-150`) →
-            // `FindPackageByUid` → `addLibPath` — so the app's apk/lib dirs
-            // enter library_dirs. Only the first pid is resolved:
-            // `TargetConfig.pid` is a single u64, while the eBPF-side filter
-            // still sees all pids.
-            let ps_output = run_capture("ps", &["-o", "uid=", "-p", &pid.to_string()])?;
-            let uid = parse_ps_uid(&ps_output)?;
-            // R-N4-1: Go logs + continues when the pid has no package
-            // (`root.go:181-184`), so a missing package must not fail the
-            // run — skip this pid's `addLibPath` + maps step, like Go's
-            // `continue`. (A dead pid fails earlier at `parse_ps_uid`;
-            // Go panics there, so Rust's clean error stays.)
-            if let Ok(package) = package_by_uid(uid) {
-                add_lib_paths(global, target, &package)?;
-                // N4: dev appends the pid's maps lib dirs after `addLibPath`
-                // (`root.go:187-195`); a maps read failure bails, like Go
-                // (`root.go:188-190` `return err`).
-                for dir in find_lib_paths(*pid)? {
-                    push_unique(&mut global.library_dirs, &dir);
-                    push_unique(&mut target.library_dirs, &dir);
-                }
-            } else {
-                eprintln!("can not find package for process_pid={pid}");
-            }
-        }
-    }
     if target.uid == 0 {
         if let Some(uid) = filters.uid_whitelist.first() {
             target.uid = u64::from(*uid);
@@ -216,77 +231,67 @@ fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Resul
     Ok(())
 }
 
-#[derive(Debug, Default)]
+/// A parsed `/data/system/packages.list` entry (dev `PackageInfo`,
+/// `helper.go:90-93`): name + uid only — the library dirs come from `pm path`
+/// and the pid's maps, never from `dumpsys` (item 1: no ABI check, no
+/// `legacyNativeLibraryDir`).
+#[derive(Debug, Clone)]
 struct PackageInfo {
+    name: String,
     uid: u32,
-    library_dir: Option<String>,
 }
 
-/// Master-era `dumpsys package <name>` (`origin/master:cli/cmd/root.go:143`);
-/// dev replaces this with `util.Get_PackageInfos()` (`helper.go:152`).
-fn package_by_name(name: &str) -> Result<PackageInfo> {
-    let output = run_capture("dumpsys", &["package", name])?;
-    let mut info = PackageInfo::default();
-    let mut saw_uid = false;
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if let Some((key, value)) = line.split_once('=') {
-            match key {
-                "userId" => {
-                    // A garbled `userId=` must not silently mean uid 0 (root).
-                    info.uid = value.trim().parse().map_err(|_| {
-                        anyhow!("bad userId for package {name}: {:?}", value.trim())
-                    })?;
-                    saw_uid = true;
-                }
-                "legacyNativeLibraryDir" => {
-                    let value = value.trim();
-                    if value.ends_with("/arm64") {
-                        info.library_dir = Some(value.to_string());
-                    } else {
-                        info.library_dir = Some(format!("{}/arm64", value));
-                    }
-                    // Only an arm64-v8a package is supported (master-era
-                    // `origin/master:cli/cmd/root.go:143-205`).
-                    let abi_ok = output
-                        .lines()
-                        .any(|l| l.trim() == "primaryCpuAbi=arm64-v8a");
-                    if !abi_ok {
-                        bail!("not support package={} (primaryCpuAbi != arm64-v8a)", name);
-                    }
-                }
-                "primaryCpuAbi" => {
-                    let value = value.trim();
-                    if value != "arm64-v8a" {
-                        bail!("not support package={} primaryCpuAbi={}", name, value);
-                    }
-                }
-                _ => {}
-            }
-        }
+/// Port of dev `util.Get_PackageInfos()` (`helper.go:152-170`): read
+/// `/data/system/packages.list` (lines `pkgname uid ...`), parse the uid, and
+/// panic on a malformed line — here a loud error, not a silent accept.
+///
+/// The hard-error ladder: a line without a space / a non-numeric uid field is
+/// an error (Go `panic`s on both). `strings.TrimSpace` in Go means the last
+/// blank line is dropped; we replicate by skipping the final empty line.
+fn parse_packages_list(content: &str) -> Result<Vec<PackageInfo>> {
+    let mut packages = Vec::new();
+    // Go `strings.TrimSpace` strips the leading/trailing blank lines (and the
+    // trailing newline) before splitting; an *interior* blank line survives
+    // and panics in Go on `parts[1]` — here it is the same loud error.
+    for (index, line) in content.trim().lines().enumerate() {
+        let mut parts = line.split_whitespace();
+        let name = parts
+            .next()
+            .ok_or_else(|| anyhow!("malformed packages.list line {}: {}", index + 1, line))?;
+        let uid_str = parts
+            .next()
+            .ok_or_else(|| anyhow!("malformed packages.list line {}: {}", index + 1, line))?;
+        let uid: u32 = uid_str.parse().map_err(|_| {
+            anyhow!(
+                "malformed packages.list line {}: bad uid {:?}",
+                index + 1,
+                uid_str
+            )
+        })?;
+        packages.push(PackageInfo {
+            name: name.to_string(),
+            uid,
+        });
     }
-    if !saw_uid && info.uid == 0 {
-        // Report W19: a package that `dumpsys` knows nothing about used to be
-        // accepted silently, leaving an empty filter and a permissive fallback.
-        bail!("can not find pkg_name={}", name);
-    }
-    Ok(info)
+    Ok(packages)
 }
 
-/// Master-era `pm list package --uid <uid>` → `package:<name>`
-/// (`origin/master:cli/cmd/root.go:104`).
-fn package_by_uid(uid: u32) -> Result<String> {
-    let output = run_capture("pm", &["list", "package", "--uid", &uid.to_string()])?;
-    first_package_name(&output).ok_or_else(|| anyhow!("can not find package by uid={}", uid))
+/// Dev `PackageInfos.FindPackageByName` (`helper.go:99-106`): first exact
+/// name match in the packages.list. Missing → the W19 loud error (Go's
+/// `can not find pkg_name=%s`, `root.go:225-227`).
+fn package_by_name(name: &str, packages: &[PackageInfo]) -> Result<PackageInfo> {
+    packages
+        .iter()
+        .find(|p| p.name == name)
+        .cloned()
+        .ok_or_else(|| anyhow!("can not find pkg_name={}", name))
 }
 
-/// First `package:<name>` line of a `pm list package --uid` output. Go's
-/// `FindPackageByUid` also returns the first match (`helper.go:108-115`);
-/// shared-uid installs emit multiple lines, so taking only the first avoids a
-/// package name containing newlines.
-fn first_package_name(output: &str) -> Option<String> {
-    let (_, name) = output.lines().next()?.split_once(':')?;
-    Some(name.trim().to_string())
+/// Dev `PackageInfos.FindPackageByUid` (`helper.go:108-115`): first uid match
+/// in the packages.list. Returns `None` for the well-known uids (root/system/
+/// shell) that have no package entry — callers decide how to handle that.
+fn package_by_uid(uid: u32, packages: &[PackageInfo]) -> Option<PackageInfo> {
+    packages.iter().find(|p| p.uid == uid).cloned()
 }
 
 /// The numeric uid in `ps -o uid= -p <pid>` output, e.g. `" 10123\n"`.
@@ -395,6 +400,24 @@ fn lib_search_path_for_apk(apk_path: &str) -> Option<std::path::PathBuf> {
 fn push_unique(list: &mut Vec<String>, value: &str) {
     if !list.iter().any(|v| v == value) {
         list.push(value.to_string());
+    }
+}
+
+fn push_unique_u32(list: &mut Vec<u32>, value: u32) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
+}
+
+/// Dev `root.go:243-248`: a resolved `-n <pkg>` adds its running pids to the
+/// attach pid whitelist, and its uid unless it is the system uid (1000). Pure
+/// so the multi-pid package regression test runs without a device.
+fn apply_package_to_whitelists(target: &mut TargetConfig, info: &PackageInfo, pids: &[u32]) {
+    for pid in pids {
+        push_unique_u32(&mut target.pid_whitelist, *pid);
+    }
+    if info.uid != 1000 {
+        push_unique_u32(&mut target.uid_whitelist, info.uid);
     }
 }
 
@@ -515,15 +538,81 @@ mod tests {
         assert_eq!(run_capture("echo", &["hi"]).unwrap().trim(), "hi");
     }
 
-    /// R31-P2: shared-uid pm output takes the first package line.
+    /// FIX3 item 1: packages.list parses name+uid; the legacy pm-path +
+    /// stat fields are ignored; the final blank line is dropped like Go's
+    /// `strings.TrimSpace` split.
     #[test]
-    fn first_package_name_takes_first_line() {
-        assert_eq!(
-            first_package_name("package:com.a\npackage:com.b"),
-            Some("com.a".to_string())
+    fn parse_packages_list_fills_name_and_uid() {
+        let list = "com.example.app 10123 0 /data/user/0/com.example.app default 3053,3054\n\n";
+        let packages = parse_packages_list(list).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "com.example.app");
+        assert_eq!(packages[0].uid, 10123);
+    }
+
+    /// FIX3 item 1: a line without the uid field is malformed → loud error
+    /// (Go `panic`s in `StrToNum` on `parts[1]` missing).
+    #[test]
+    fn parse_packages_list_malformed_line_is_a_loud_error() {
+        let err = parse_packages_list("com.example.app\n").unwrap_err();
+        assert!(
+            err.to_string().contains("malformed packages.list"),
+            "{err:#}"
         );
-        assert_eq!(first_package_name(""), None);
-        assert_eq!(first_package_name("no-colon"), None);
+        let err = parse_packages_list("com.example.app notanumber 0\n").unwrap_err();
+        assert!(err.to_string().contains("bad uid"), "{err:#}");
+        assert!(parse_packages_list("").unwrap().is_empty());
+    }
+
+    /// FIX3 item 2: package-by-name and package-by-uid hit the parsed list;
+    /// unknown entries produce the loud errors (W19), never an empty filter
+    /// with a permissive fallback.
+    #[test]
+    fn package_lookup_is_loud_on_missing_entries() {
+        let packages = parse_packages_list("com.example.app 10123 0\ncom.other 10124 0\n").unwrap();
+        assert_eq!(
+            package_by_name("com.example.app", &packages).unwrap().uid,
+            10123
+        );
+        let err = package_by_name("com.missing", &packages).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("can not find pkg_name=com.missing"),
+            "{err:#}"
+        );
+        assert_eq!(package_by_uid(10124, &packages).unwrap().name, "com.other");
+        assert!(package_by_uid(99999, &packages).is_none());
+    }
+
+    /// FIX3 item 2a: a package with multiple running pids resolves to the full
+    /// pid set (dev `root.go:243` appends every pid), and the uid joins unless
+    /// it is the system uid (1000) (`root.go:244-246`).
+    #[test]
+    fn multi_pid_package_resolves_to_full_pid_set() {
+        let mut target = TargetConfig {
+            pid_whitelist: vec![1],
+            ..Default::default()
+        };
+        let info = PackageInfo {
+            name: "com.example.app".to_string(),
+            uid: 10123,
+        };
+        apply_package_to_whitelists(&mut target, &info, &[10, 20, 10]);
+        assert_eq!(
+            target.pid_whitelist,
+            vec![1, 10, 20],
+            "every pid joins once, dedup'd, keeping the CLI pids"
+        );
+        assert_eq!(target.uid_whitelist, vec![10123]);
+
+        // System-uid package: pid set still joins; uid does not.
+        let system = PackageInfo {
+            name: "com.android.systemui".to_string(),
+            uid: 1000,
+        };
+        apply_package_to_whitelists(&mut target, &system, &[30]);
+        assert_eq!(target.pid_whitelist, vec![1, 10, 20, 30]);
+        assert_eq!(target.uid_whitelist, vec![10123]);
     }
 
     /// R31-P1: `ps -o uid=` output parses to a u32.
@@ -569,17 +658,65 @@ mod tests {
         assert_eq!(parse_ps_name_pids("", "com.foo"), Vec::<u32>::new());
     }
 
-    /// R-N4-1: a live pid with no package (no `dumpsys` on host, so the
-    /// package lookup fails) warns and continues instead of failing the
-    /// run — Go logs `can not find package for process_pid=%d` + `continue`
-    /// (`root.go:181-184`). `resolve_target` must return `Ok` and still
-    /// record the pid.
+    /// R-N4-1: a live pid with no package (no `packages.list` entry on the
+    /// test host, so the package lookup fails) warns and continues instead of
+    /// failing the run — Go logs `can not find package for process_pid=%d` +
+    /// `continue` (`root.go:181-184`). `resolve_target` must return `Ok` and
+    /// still record the pid.
     #[test]
     fn resolve_target_first_pid_without_package_warns_and_continues() {
         let mut global = GlobalConfig::default();
         let mut target = TargetConfig::default();
         global.pid = std::process::id().to_string();
-        resolve_target(&mut global, &mut target).unwrap();
+        resolve_target_inner(&mut global, &mut target, Some("")).unwrap();
         assert_eq!(target.pid, u64::from(std::process::id()));
+    }
+
+    /// FIX3 P1-11: `-p` with several pids must resolve and attach ALL of them
+    /// (Go `root.go:178` loops the whole `PidWhitelist`).
+    ///
+    /// Baseline-failure analysis (the test cannot be compiled/run in this
+    /// sandbox — no libelf headers, read-only cargo registry — but it would
+    /// fail on the FIX2 baseline by code-path analysis): on `9d87536`,
+    /// `resolve_target` resolves only `filters.pid_whitelist.first()`
+    /// (`root.rs:181`), so the second pid's package and maps lib dirs are
+    /// never resolved and the second pid's probe never attaches — on device,
+    /// `find_lib_resolved` for that pid's library fails (or its events are
+    /// filtered out), matching checklist A4's only-first behavior. This test
+    /// pins the resolved state that makes the device behavior correct: the
+    /// display scalar stays first-wins while every `-p` pid lands in the
+    /// attach whitelist.
+    #[test]
+    fn resolve_target_multi_pid_resolves_every_pid_for_attach() {
+        // A real second, live pid (the test process itself is the first).
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let self_pid = std::process::id();
+
+        let mut global = GlobalConfig {
+            pid: format!("{self_pid},{child_pid}"),
+            ..Default::default()
+        };
+        let mut target = TargetConfig::default();
+        // Empty packages.list sample: on the host every pid's package lookup
+        // misses and warns+continues (Go `root.go:181-184`), so the test
+        // observes the resolved whitelist without needing a device.
+        resolve_target_inner(&mut global, &mut target, Some("")).unwrap();
+        assert_eq!(
+            target.pid,
+            u64::from(self_pid),
+            "display scalar stays first-wins"
+        );
+        assert_eq!(
+            target.pid_whitelist,
+            vec![self_pid as u32, child_pid],
+            "every -p pid must reach the attach whitelist"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

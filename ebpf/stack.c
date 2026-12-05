@@ -28,6 +28,8 @@ int tracepoint__sched__sched_process_fork(struct bpf_raw_tracepoint_args *ctx)
 
     if (*pid == parent_ns_pid){
         ret = bpf_map_update_elem(&child_parent_map, &child_ns_pid, &parent_ns_pid, BPF_ANY);
+        if (unlikely(ret != 0))
+            bpf_printk("[stack] child_parent_map full: child %d parent %d ret %ld\n", child_ns_pid, parent_ns_pid, ret);
     } else {
         bpf_printk("[stack] parent pid from map:%d\n", *pid);
     }

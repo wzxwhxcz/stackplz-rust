@@ -24,8 +24,6 @@ pub struct TargetConfig {
     /// `config_module.go:991-993`). The previous stack module hard-coded `0xFF`
     /// here, which authorised every group for every run (report W17).
     pub trace_uid_group: u32,
-    /// `-n` values that are package names (everything that is not a uid group).
-    pub package_names: Vec<String>,
     /// Effective attach whitelists: the CLI `-p`/`-u` lists plus the pids/
     /// uids resolved from `-n <pkg>` (dev `root.go:243-248`). Both module
     /// consumers (`stack_cmd`, `syscall_cmd`) read these so the resolved
@@ -55,7 +53,6 @@ impl TargetConfig {
             name: package_names.first().cloned().unwrap_or_default(),
             pid: pid_list.first().copied().unwrap_or(0) as u64,
             trace_uid_group,
-            package_names,
             ..Default::default()
         })
     }
@@ -84,11 +81,11 @@ mod tests {
                 | TraceGroup::Iso as u32
         );
         assert_eq!(target.trace_uid_group, 0b11_1110);
-        assert!(target.package_names.is_empty());
     }
 
-    /// A package name still lands in `package_names` and is not silently
-    /// dropped (report W19: a non-existent package used to be `Ok`).
+    /// A package name still lands in `target.name` (not in the removed
+    /// `package_names` field) and is not silently dropped (report W19: a
+    /// non-existent package used to be `Ok`).
     #[test]
     fn package_names_are_kept_separate_from_groups() {
         let global = GlobalConfig {
@@ -97,7 +94,6 @@ mod tests {
         };
         let target = TargetConfig::from_globals(&global).unwrap();
         assert_eq!(target.trace_uid_group, TraceGroup::Root as u32);
-        assert_eq!(target.package_names, vec!["com.example.app".to_string()]);
         assert_eq!(target.name, "com.example.app");
     }
 

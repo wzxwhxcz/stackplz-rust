@@ -48,7 +48,7 @@ pub use filter::{
     BLACKLIST_FILTER, EQUAL_FILTER, GREATER_FILTER, LESS_FILTER, REPLACE_FILTER, UNKNOWN_FILTER,
     WHITELIST_FILTER,
 };
-pub use global::{GlobalConfig, MAX_LIST_COUNT};
+pub use global::{GlobalConfig, RenderOptions, MAX_LIST_COUNT};
 pub use hook_json::{BaseHookConfig, HookConfig, LibHookConfig};
 pub use point_arg::{PointArg, UprobeArgs, EBPF_SYS_ENTER, EBPF_UPROBE_ENTER};
 pub use point_parser::{parse_arg_type, parse_hook_point};

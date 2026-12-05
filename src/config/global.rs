@@ -56,6 +56,24 @@ pub struct GlobalConfig {
 
     // ---- output / logging ----
     pub dump_hex: bool,
+    // FIX4 item 2: the nine Go output flags (`root.go:651-671`). FIX3
+    // restored them on the `Cli` parse side only; they are wired here into
+    // `GlobalConfig` (mirroring Go's `GlobalConfig` fields of the same
+    // names) and carried to the render layer as `RenderOptions` below.
+    // Fidelity notes live on `RenderOptions`: --regs has no render effect
+    // (no register buffer in the decoded events), --showpc only feeds the
+    // native unwinder (no production caller), --color's argtype hex-dump
+    // coloring is not threaded yet, and --dumpret is a setup-time action,
+    // not a render mode.
+    pub show_time: bool,
+    pub show_uid: bool,
+    pub show_regs: bool,
+    pub reg_name: String,
+    pub get_off: bool,
+    pub fmt_json: bool,
+    pub color: bool,
+    pub show_pc: bool,
+    pub dump_ret: bool,
     pub debug: bool,
     pub quiet: bool,
     pub log_file: String,
@@ -67,6 +85,67 @@ pub struct GlobalConfig {
 
     /// Directory of the running executable; populated by `persistent_pre_run`.
     pub exec_path: String,
+}
+
+/// Output-render options carried from the nine Go output flags
+/// (--showtime/--showuid/--regs/--reg/--getoff/--json/-j/--color/--showpc,
+/// `root.go:651-671`). Mirrors the `ModuleConfig` render fields
+/// (`config_module.go:776-795`) that `InitCommonConfig` copies from
+/// `GlobalConfig` (`:840-874`). `--dumpret` is NOT here: Go handles it as a
+/// setup-time action (`DumpSymbolRet`, `root.go:525-572`) before any hook
+/// runs, so it stays a plain `GlobalConfig` field.
+///
+/// Fidelity notes (FIX4 item 2) — a flag is carried even when its render
+/// effect is not (yet) implementable, so the CLI accepts it and a follow-up
+/// can wire the last mile without re-plumbing the flags:
+/// - `show_regs`: accepted, NO render effect. Go appends the full register
+///   file from the perf-sample `RegsBuffer`/`UnwindBuffer`
+///   (`event_context.go:209-231`), and this crate's decoded events carry no
+///   register buffer — the eBPF side never emits `UnwindBuf`/`RegsBuf`
+///   (same reason `--stack` stays removed, `args.rs`). Rendering a partial
+///   list would be misleading, so the flag is stored and ignored.
+/// - `show_pc`: accepted, NO render effect. Go only forwards it into
+///   `UnwindOption.ShowPC` (`event_context.go:284`) for the native
+///   unwinder, which has no production caller here; the text render always
+///   shows PC.
+/// - `color`: accepted, NOT YET applied. Go's `--color` only swaps
+///   `HexDumpPure` for `HexDumpGreen` inside the argtype layer
+///   (`argtype/config_struct.go:104-114`); threading it through
+///   `parse_point_arg` is outside this round's file scope. The flag is
+///   carried so that follow-up needs no CLI re-plumbing.
+/// - `reg_name`: implemented for the registers the decoded event carries
+///   (`lr`, `sp`, `pc`); `x0`–`x29` need the same register buffer as
+///   `--regs` and are skipped with the limitation documented at the call
+///   site (`event/render.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct RenderOptions {
+    pub dump_hex: bool,
+    pub show_time: bool,
+    pub show_uid: bool,
+    pub show_regs: bool,
+    pub reg_name: String,
+    pub get_off: bool,
+    pub fmt_json: bool,
+    pub color: bool,
+    pub show_pc: bool,
+}
+
+impl RenderOptions {
+    /// Build from the global flags (Go `InitCommonConfig` copies these nine
+    /// fields from `GlobalConfig` into each module's `ModuleConfig`).
+    pub fn from_global(global: &GlobalConfig) -> Self {
+        Self {
+            dump_hex: global.dump_hex,
+            show_time: global.show_time,
+            show_uid: global.show_uid,
+            show_regs: global.show_regs,
+            reg_name: global.reg_name.clone(),
+            get_off: global.get_off,
+            fmt_json: global.fmt_json,
+            color: global.color,
+            show_pc: global.show_pc,
+        }
+    }
 }
 
 impl GlobalConfig {
@@ -93,6 +172,15 @@ impl GlobalConfig {
             library: cli.library.clone(),
             library_dirs: cli.libdirs.clone(),
             dump_hex: cli.dumphex,
+            show_time: cli.showtime,
+            show_uid: cli.showuid,
+            show_regs: cli.regs,
+            reg_name: cli.reg.clone(),
+            get_off: cli.getoff,
+            fmt_json: cli.json,
+            color: cli.color,
+            show_pc: cli.showpc,
+            dump_ret: cli.dumpret,
             debug: cli.debug,
             quiet: cli.quiet,
             log_file: cli.out.clone(),
@@ -322,6 +410,16 @@ mod tests {
             "--sdk-int",
             "28",
             "--nocheck",
+            "--showtime",
+            "--showuid",
+            "--regs",
+            "--reg",
+            "x0,lr",
+            "--getoff",
+            "-j",
+            "--color",
+            "--showpc",
+            "--dumpret",
         ]);
         let g = GlobalConfig::from(&cli);
         assert_eq!(g.uid, "1000");
@@ -331,6 +429,20 @@ mod tests {
         assert_eq!(g.buffer, 16);
         assert_eq!(g.sdk_int, 28);
         assert!(g.nocheck);
+        assert!(g.show_time);
+        assert!(g.show_uid);
+        assert!(g.show_regs);
+        assert_eq!(g.reg_name, "x0,lr");
+        assert!(g.get_off);
+        assert!(g.fmt_json);
+        assert!(g.color);
+        assert!(g.show_pc);
+        assert!(g.dump_ret);
+        // The render carrier copies the same nine fields.
+        let r = RenderOptions::from_global(&g);
+        assert!(r.show_time && r.show_uid && r.show_regs && r.get_off);
+        assert!(r.fmt_json && r.color && r.show_pc);
+        assert_eq!(r.reg_name, "x0,lr");
         assert!(!g.is_32bit());
     }
 }

@@ -72,6 +72,11 @@ pub struct StackConfig {
     /// point parser bakes the flag into) ever hex-dumped. Mirrors
     /// `SyscallConfig.dump_hex`.
     pub dump_hex: bool,
+    /// FIX4 item 2: the nine Go output flags as one render carrier
+    /// (`config/global.rs::RenderOptions`, mirroring Go `ModuleConfig`'s
+    /// `ShowRegs`/`GetOff`/`RegName`/`FmtJson`/`Color`/`ShowPC`/`ShowTime`/
+    /// `ShowUid`). The perf callback reads it when rendering each event.
+    pub render: crate::config::RenderOptions,
 }
 
 impl Default for StackConfig {
@@ -97,6 +102,7 @@ impl Default for StackConfig {
             kill_signal: 0,
             tkill_signal: 0,
             dump_hex: false,
+            render: crate::config::RenderOptions::default(),
         }
     }
 }

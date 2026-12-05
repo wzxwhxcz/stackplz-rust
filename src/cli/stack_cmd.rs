@@ -101,6 +101,9 @@ pub fn build_stack_config(global: &GlobalConfig, target: &TargetConfig) -> Resul
         // Round 11 / Q1: the global `--dumphex` flag, same line as the
         // syscall side (`syscall_cmd.rs`).
         dump_hex: global.dump_hex,
+        // FIX4 item 2: the nine Go output flags, one carrier (Go
+        // `InitCommonConfig` copies the same fields into `ModuleConfig`).
+        render: crate::config::RenderOptions::from_global(global),
         // A stack-only run has no `-s`, so dev's `SysCallConf.TraceMode` stays at
         // its zero value, `TRACE_COMMON` (0).
         trace_mode: crate::contract::consts::TRACE_COMMON,
@@ -145,6 +148,7 @@ fn dev_point_to_uprobe_args(
     resolved: &ResolvedLib,
     index: usize,
     point: &PointConfig,
+    logger: &crate::logger::Logger,
 ) -> Result<UprobeArgs> {
     let mut ua = UprobeArgs::new();
     ua.index = index as u32;
@@ -189,7 +193,7 @@ fn dev_point_to_uprobe_args(
 
     for (arg_index, param) in point.params.iter().enumerate() {
         ua.point_args
-            .push(param.get_point_arg(arg_index as u32, EBPF_UPROBE_ENTER)?);
+            .push(param.get_point_arg(arg_index as u32, EBPF_UPROBE_ENTER, logger)?);
     }
     Ok(ua)
 }
@@ -275,7 +279,10 @@ fn skip_warning(reason: &str, path: &str, off: u64, point: &UprobeArgs) -> Strin
 /// duplicates. Companions dedup among themselves by `(target, enter_key)`:
 /// the same key means the same main's exit attached twice; different keys
 /// mean different mains.
-fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> Result<()> {
+fn dedup_cross_probe_targets(
+    probes: &mut [(ProbeConfig, Vec<UprobeArgs>)],
+    logger: &crate::logger::Logger,
+) -> Result<()> {
     const SAVE: u8 = 1;
     const LOAD: u8 = 2;
     let mut seen: HashSet<(String, u64, u8, u32)> = HashSet::new();
@@ -330,7 +337,7 @@ fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> R
                 } else {
                     "duplicate attach to"
                 };
-                eprintln!("{}", skip_warning(reason, path, *off, &point));
+                logger.println(&skip_warning(reason, path, *off, &point));
                 continue;
             }
             kept.push(point);
@@ -347,10 +354,24 @@ fn dedup_cross_probe_targets(probes: &mut [(ProbeConfig, Vec<UprobeArgs>)]) -> R
 /// `None` means no `-w` points remain (none given, or all were bound). Points
 /// from `-w` and `-c/--config` are merged into one list and renumbered once at
 /// the end (R15-5 / R15-7).
+/// Test-facing wrapper: builds probes with a default (stdout) Logger.
+/// Production `run` uses [`build_probes_with_logger`] so the shared Logger
+/// (`--quiet`/`-o`) applies to the dedup/disabled-hook diagnostics.
+#[cfg(test)]
 fn build_probes(
     global: &GlobalConfig,
     target: &TargetConfig,
     w_points: Option<(ResolvedLib, Vec<UprobeArgs>)>,
+) -> Result<Vec<(ProbeConfig, Vec<UprobeArgs>)>> {
+    let logger = crate::logger::Logger::new("");
+    build_probes_with_logger(global, target, w_points, &logger)
+}
+
+fn build_probes_with_logger(
+    global: &GlobalConfig,
+    target: &TargetConfig,
+    w_points: Option<(ResolvedLib, Vec<UprobeArgs>)>,
+    logger: &crate::logger::Logger,
 ) -> Result<Vec<(ProbeConfig, Vec<UprobeArgs>)>> {
     let mut probes: Vec<(ProbeConfig, Vec<UprobeArgs>)> = Vec::new();
 
@@ -416,7 +437,7 @@ fn build_probes(
             for lib_hook in &hook_cfg.libs {
                 if lib_hook.disable {
                     if global.debug {
-                        eprintln!("disabled, skip hook {}", lib_hook.library);
+                        logger.println(&format!("disabled, skip hook {}", lib_hook.library));
                     }
                     continue;
                 }
@@ -494,7 +515,7 @@ fn build_probes(
         let resolved = find_lib_resolved(&cfg.library, &target.library_dirs)?;
         let library = resolved.lib_path.clone();
         for (index, point) in cfg.points.iter().enumerate() {
-            let ua = dev_point_to_uprobe_args(&resolved, index, point)?;
+            let ua = dev_point_to_uprobe_args(&resolved, index, point, logger)?;
             // R12-2: a two-segment `symbol+offset` point carries its own
             // attach attributes, so its probe is a library-level carrier
             // like `-w` — `ProbeConfig::check` requires exactly one of
@@ -529,7 +550,7 @@ fn build_probes(
     // final attach target (the old attach-loop dedup could only see duplicates
     // within a single probe). Runs after renumber because renumber remaps
     // `enter_key` by original index and companion pairing depends on it.
-    dedup_cross_probe_targets(&mut probes)?;
+    dedup_cross_probe_targets(&mut probes, logger)?;
     // Dedup removed whole points (and their exit companions); renumber again so
     // the surviving points keep `index == pos` (the BPF map and attach loop key
     // by position).
@@ -615,7 +636,23 @@ fn spawn_failure_error(prefix: Option<String>, panics: &[(String, String)]) -> a
 /// completion semantics for one module family (round 12 / R11-7): a trace
 /// module never legitimately ends on its own, so all-Ok without an interrupt is
 /// an error, not a success.
+/// Test-facing wrapper: runs jobs with a default (stdout) Logger.
+/// Production `run` uses [`run_jobs_concurrently_with_logger`] so the shared
+/// Logger (`--quiet`/`-o`) applies to the interrupt-drain diagnostics.
+#[cfg(test)]
 fn run_jobs_concurrently<F>(jobs: Vec<F>, interrupted: impl Fn() -> bool) -> Result<()>
+where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    let logger = crate::logger::Logger::new("");
+    run_jobs_concurrently_with_logger(jobs, interrupted, &logger)
+}
+
+fn run_jobs_concurrently_with_logger<F>(
+    jobs: Vec<F>,
+    interrupted: impl Fn() -> bool,
+    logger: &crate::logger::Logger,
+) -> Result<()>
 where
     F: FnOnce() -> Result<()> + Send + 'static,
 {
@@ -675,7 +712,7 @@ where
             #[cfg(test)]
             INTERRUPT_DRAIN_REPORTED.fetch_add(errs.len() as u64, Ordering::SeqCst);
             for err in errs {
-                eprintln!("{err}");
+                logger.println(&err);
             }
             return Ok(());
         }
@@ -791,7 +828,15 @@ pub fn run(
     crate::argtype::init_argtypes();
 
     let stack_conf = build_stack_config(global, target)?;
-    let probes = build_probes(global, target, w_points)?;
+    let probes = build_probes_with_logger(global, target, w_points, &logger)?;
+
+    // FIX4 item 2: `--dumpret` (Go `root.go:340-344`): dump the `ret`
+    // offsets for every hook point's symbol, then stop without starting any
+    // module (Go `os.Exit(0)` at the end of `DumpSymbolRet`).
+    if global.dump_ret {
+        dump_symbol_ret(probes.iter().flat_map(|(_, pts)| pts.iter()), &logger);
+        return Ok(());
+    }
 
     // Round 10 / M3 + round 12 / R11-7: every probe gets its own module thread
     // (`module.run()` blocks in its poll loop), so a multi-probe `-c` config no
@@ -827,7 +872,7 @@ pub fn run(
                 }
             })
             .collect();
-        run_jobs_concurrently(jobs, crate::cli::interrupted)
+        run_jobs_concurrently_with_logger(jobs, crate::cli::interrupted, &logger)
     };
     // Round 7 / F1: the drop counter added in round 6 had no reader, so a
     // full disk / closed stdout stayed silent. Round 14 / R13-2: the warning
@@ -836,6 +881,132 @@ pub fn run(
     // first's). Presentation moved to `run_modules`, after its wait loop,
     // where it runs exactly once for the whole process.
     result
+}
+
+/// Find `needle` in `haystack`, returning the first offset, or `None`
+/// (Go `bytes.Index` returns -1; `None` plays that role here).
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Go `util.FindIns` (`helper.go:79-88`): the offsets (as `0x%x` strings,
+/// joined with `,`) of the `ret` instruction inside a symbol's bytes.
+///
+/// Faithful quirk: the loop slices the haystack to start AT the first hit,
+/// so the next search returns offset 0 and the loop exits — at most ONE
+/// offset is ever returned, and a `ret` at the symbol's very first byte
+/// yields nothing (the `> 0` guard). The second hit's offset would also be
+/// mis-computed (Go never accumulates the slice base), but that path is
+/// unreachable because the loop always exits after the first append.
+fn find_ins(sym_offset: u64, sym_data: &[u8], ins: &[u8]) -> String {
+    let mut result: Vec<String> = Vec::new();
+    let mut data = sym_data;
+    while let Some(off) = find_subslice(data, ins) {
+        if off == 0 {
+            break;
+        }
+        result.push(format!("0x{:x}", sym_offset + off as u64));
+        data = &data[off..];
+    }
+    result.join(",")
+}
+
+/// Go `util.FindRet` (`helper.go:57-77`): read a symbol's bytes from the
+/// library file and find the ARM64 `ret` instruction (`0xd65f03c0`,
+/// little-endian bytes `C0 03 5F D6`).
+///
+/// Go seeks to the symbol's `st_value` directly (treating it as a file
+/// offset, which holds for the usual first-LOAD layout); this does the same.
+fn find_ret(lib_path: &str, sym_offset: u64, sym_size: u64) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(lib_path)?;
+    file.seek(SeekFrom::Start(sym_offset))?;
+    let mut buf = vec![0u8; sym_size as usize];
+    file.read_exact(&mut buf)?;
+    const RET: &[u8; 4] = &[0xC0, 0x03, 0x5F, 0xD6];
+    Ok(find_ins(sym_offset, &buf, RET))
+}
+
+/// Parse one `readelf -s` symbol line into `(value, size, name)`.
+///
+/// Go `DumpSymbolRet` (`root.go:543-549`) scans each line with
+/// `Fscanf("%d: %x %d %s %s %s %s %s")` and only proceeds when all 8 fields
+/// scan: `Num: Value Size Type Bind Vis Ndx Name`. The name is a single
+/// token (Go `%s`), so a line with fewer than 8 whitespace-separated fields
+/// is skipped.
+fn parse_readelf_sym_line(line: &str) -> Option<(u64, u64, String)> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 8 {
+        return None;
+    }
+    let value = u64::from_str_radix(fields[1], 16).ok()?;
+    let size: u64 = fields[2].parse().ok()?;
+    Some((value, size, fields[7].to_string()))
+}
+
+/// FIX4 item 2: `--dumpret` — Go `DumpSymbolRet` (`root.go:525-572`).
+///
+/// Setup-time action, not a render mode: for every hook point with a symbol,
+/// run `readelf -s <lib> | grep <symbol>`, parse each symbol line, and scan
+/// the symbol's bytes for the ARM64 `ret` instruction via [`find_ret`].
+/// Results go through the Logger exactly like Go's `Logger.Printf` lines.
+/// A point with no symbol is skipped; a failed readelf logs a warning and
+/// continues with the next point. The caller returns early without starting
+/// any module (Go `os.Exit(0)` at the end of `DumpSymbolRet`).
+fn dump_symbol_ret<'a>(
+    points: impl Iterator<Item = &'a UprobeArgs>,
+    logger: &crate::logger::Logger,
+) {
+    for point in points {
+        if point.symbol.is_empty() {
+            continue;
+        }
+        let lib_path = if point.lib_path.is_empty() {
+            point.real_file_path.clone()
+        } else {
+            point.lib_path.clone()
+        };
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("readelf -s {lib_path} | grep {}", point.symbol))
+            .output();
+        let content = match output {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            _ => {
+                logger.println(&format!(
+                    "warn, readelf parse for {} failed, lib:{}",
+                    point.symbol, lib_path
+                ));
+                continue;
+            }
+        };
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((sym_value, sym_size, sym_name)) = parse_readelf_sym_line(line) else {
+                continue;
+            };
+            match find_ret(&lib_path, sym_value, sym_size) {
+                Ok(ret_info) if !ret_info.is_empty() => {
+                    logger.println(&format!(
+                        "FindRet for {} -> [{}] sym:{} offset:0x{:x}",
+                        point.symbol, ret_info, sym_name, sym_value
+                    ));
+                }
+                _ => {
+                    logger.println(&format!(
+                        "FindRet for {} failed, sym:{} offset:0x{:x}",
+                        point.symbol, sym_name, sym_value
+                    ));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -860,6 +1031,51 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// FIX4 item 2: `find_ins` mirrors Go's `FindIns` quirk — the loop
+    /// slices the haystack to start AT the first hit, so at most one offset
+    /// is ever returned, and a `ret` at offset 0 yields nothing.
+    #[test]
+    fn find_ins_returns_first_ret_only() {
+        const RET: &[u8; 4] = &[0xC0, 0x03, 0x5F, 0xD6];
+        // ret at 1, another at 5: only the first is reported.
+        let data = [0x00, 0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6];
+        assert_eq!(find_ins(0x1000, &data, RET), "0x1001");
+        // ret at offset 0: the `> 0` guard yields nothing.
+        let data = [0xC0, 0x03, 0x5F, 0xD6, 0x00];
+        assert_eq!(find_ins(0x1000, &data, RET), "");
+        // no ret at all.
+        assert_eq!(find_ins(0x1000, &[0x00, 0x01, 0x02], RET), "");
+    }
+
+    /// FIX4 item 2: `find_ret` reads a symbol's bytes from a file and
+    /// finds the `ret` instruction in them.
+    #[test]
+    fn find_ret_scans_symbol_bytes() {
+        let p = temp_cfg_path("findret");
+        std::fs::write(&p, [0x00, 0xC0, 0x03, 0x5F, 0xD6, 0x00]).unwrap();
+        let got = find_ret(p.to_str().unwrap(), 0, 6).unwrap();
+        assert_eq!(got, "0x1");
+        // A short read (size past EOF) is an error, like Go's `Read` error.
+        assert!(find_ret(p.to_str().unwrap(), 0, 99).is_err());
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// FIX4 item 2: `readelf -s` lines parse as Go's
+    /// `Fscanf("%d: %x %d %s %s %s %s %s")` — 8 fields, value hex, size
+    /// decimal, name a single token.
+    #[test]
+    fn readelf_sym_line_parses() {
+        let (value, size, name) = parse_readelf_sym_line(
+            "    12: 0000000000012340    42 FUNC    GLOBAL DEFAULT   12 malloc",
+        )
+        .unwrap();
+        assert_eq!(value, 0x12340);
+        assert_eq!(size, 42);
+        assert_eq!(name, "malloc");
+        assert!(parse_readelf_sym_line("garbage line").is_none());
+        assert!(parse_readelf_sym_line("    12: 0000000000012340").is_none());
     }
 
     #[test]
@@ -2032,7 +2248,13 @@ mod tests {
             signal: String::new(),
             params: Vec::new(),
         };
-        let ua = dev_point_to_uprobe_args(&resolved_lib("libnative-lib.so"), 0, &point).unwrap();
+        let ua = dev_point_to_uprobe_args(
+            &resolved_lib("libnative-lib.so"),
+            0,
+            &point,
+            &crate::logger::Logger::new(""),
+        )
+        .unwrap();
         assert_eq!(ua.symbol, "0X10");
         assert_eq!(ua.offset, 0);
     }
@@ -2051,7 +2273,13 @@ mod tests {
             signal: String::new(),
             params: Vec::new(),
         };
-        let ua = dev_point_to_uprobe_args(&resolved_lib("libnative-lib.so"), 0, &point).unwrap();
+        let ua = dev_point_to_uprobe_args(
+            &resolved_lib("libnative-lib.so"),
+            0,
+            &point,
+            &crate::logger::Logger::new(""),
+        )
+        .unwrap();
         assert_eq!(ua.symbol, "open");
         assert_eq!(ua.offset, 0x10);
     }
@@ -2252,7 +2480,8 @@ mod tests {
                 ],
             ),
         ];
-        dedup_cross_probe_targets(&mut probes).unwrap();
+        let logger = crate::logger::Logger::new("");
+        dedup_cross_probe_targets(&mut probes, &logger).unwrap();
         assert_eq!(probes[0].1.len(), 1, "first-seen main kept");
         assert_eq!(
             probes[1].1.len(),
@@ -2284,7 +2513,8 @@ mod tests {
                 }],
             ),
         ];
-        dedup_cross_probe_targets(&mut probes).unwrap();
+        let logger = crate::logger::Logger::new("");
+        dedup_cross_probe_targets(&mut probes, &logger).unwrap();
         assert_eq!(probes[0].1.len(), 1, "SAVE main kept");
         assert_eq!(probes[1].1.len(), 1, "LOAD companion kept");
     }
@@ -2297,7 +2527,8 @@ mod tests {
             (blank_probe(), vec![blank_point(0, 1, 0x20)]),
             (blank_probe(), vec![blank_point(0, 1, 0x20)]),
         ];
-        dedup_cross_probe_targets(&mut probes).unwrap();
+        let logger = crate::logger::Logger::new("");
+        dedup_cross_probe_targets(&mut probes, &logger).unwrap();
         assert_eq!(probes[0].1.len(), 1, "first SAVE kept");
         assert_eq!(probes[1].1.len(), 0, "second SAVE dropped");
     }
@@ -2324,7 +2555,8 @@ mod tests {
                 },
             ],
         )];
-        dedup_cross_probe_targets(&mut probes).unwrap();
+        let logger = crate::logger::Logger::new("");
+        dedup_cross_probe_targets(&mut probes, &logger).unwrap();
         assert_eq!(
             probes[0].1.len(),
             2,
@@ -2380,7 +2612,8 @@ mod tests {
                 vec![blank_point(0, 0, 0)],
             ),
         ];
-        dedup_cross_probe_targets(&mut probes).unwrap();
+        let logger = crate::logger::Logger::new("");
+        dedup_cross_probe_targets(&mut probes, &logger).unwrap();
         assert_eq!(probes[0].1.len(), 1);
         assert_eq!(probes[1].1.len(), 1);
     }

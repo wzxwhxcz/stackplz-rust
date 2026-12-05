@@ -17,7 +17,7 @@ use crate::assets;
 use crate::config::filter::add_filter;
 use crate::config::global::{parse_id_list, parse_name_list, GlobalConfig};
 use crate::config::{TargetConfig, MAX_TID_BLACKLIST_COUNT};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 
 /// The tid blacklist as both the full `common_list` payload and the legacy
 /// 5-entry `filter_map` array.
@@ -85,7 +85,11 @@ impl ResolvedFilters {
 
 /// The persistent pre-run. Returns usage-class errors (the caller maps them to
 /// exit code 2, matching Go's panic exit status).
-pub fn persistent_pre_run(global: &mut GlobalConfig, target: &mut TargetConfig) -> Result<()> {
+pub fn persistent_pre_run(
+    global: &mut GlobalConfig,
+    target: &mut TargetConfig,
+    logger: &crate::logger::Logger,
+) -> Result<()> {
     // 1. Executable directory (`root.go:138-148`).
     let exe =
         std::env::current_exe().map_err(|e| anyhow!("please build as executable binary, {}", e))?;
@@ -114,7 +118,7 @@ pub fn persistent_pre_run(global: &mut GlobalConfig, target: &mut TargetConfig) 
     }
 
     // 6. Resolve `-n` (uid groups + packages), `-u` (uid list) into the target.
-    resolve_target(global, target)?;
+    resolve_target(global, target, logger)?;
 
     Ok(())
 }
@@ -124,12 +128,16 @@ pub fn persistent_pre_run(global: &mut GlobalConfig, target: &mut TargetConfig) 
 /// `-n root/system/shell/app/iso` only sets the group bits (no device call);
 /// every other `-n` token is a package name and must resolve, otherwise the run
 /// fails — report W19: a non-existent package used to come back `Ok`.
-fn resolve_target(global: &mut GlobalConfig, target: &mut TargetConfig) -> Result<()> {
+fn resolve_target(
+    global: &mut GlobalConfig,
+    target: &mut TargetConfig,
+    logger: &crate::logger::Logger,
+) -> Result<()> {
     // dev: `util.Get_PackageInfos()` reads `/data/system/packages.list` once at
     // startup (`helper.go:152-170`) and all lookups hit that in-memory list.
     let content = std::fs::read_to_string("/data/system/packages.list")
         .map_err(|e| anyhow!("read /data/system/packages.list failed: {}", e))?;
-    resolve_target_inner(global, target, Some(&content))
+    resolve_target_inner(global, target, Some(&content), logger)
 }
 
 /// Testable core of [`resolve_target`]: `packages_list` is `Some` with the
@@ -139,6 +147,7 @@ fn resolve_target_inner(
     global: &mut GlobalConfig,
     target: &mut TargetConfig,
     packages_list: Option<&str>,
+    logger: &crate::logger::Logger,
 ) -> Result<()> {
     let filters = ResolvedFilters::from_globals(global)?;
     target.tid_blacklist = filters.tid_blacklist.legacy;
@@ -146,7 +155,6 @@ fn resolve_target_inner(
 
     let (trace_uid_group, package_names) = crate::config::global::parse_name_groups(&global.name);
     target.trace_uid_group = trace_uid_group;
-    target.package_names = package_names.clone();
 
     // The effective attach whitelists. Both module consumers read these merged
     // lists (Go keeps one `ModuleConfig` and builds the maps from the same
@@ -181,7 +189,7 @@ fn resolve_target_inner(
                 push_unique(&mut target.library_dirs, &dir);
             }
         } else {
-            eprintln!("can not find package for process_pid={pid}");
+            logger.println(&format!("can not find package for process_pid={pid}"));
         }
     }
 
@@ -209,7 +217,7 @@ fn resolve_target_inner(
         target.name = name.clone();
         // `root.go:229-241`: maps lib dirs from every running process of the
         // package; a maps read failure bails, like Go (`root.go:232-235`).
-        let pids = find_pids_by_name(name);
+        let pids = find_pids_by_name(name, logger);
         for pid in &pids {
             for dir in find_lib_paths(*pid)? {
                 push_unique(&mut global.library_dirs, &dir);
@@ -218,7 +226,7 @@ fn resolve_target_inner(
         }
         // `root.go:243-248`: the package's pids join the attach whitelist and
         // its uid joins unless it is the system uid (1000).
-        apply_package_to_whitelists(target, &info, &pids);
+        apply_package_to_whitelists(target, &info, &pids)?;
         add_lib_paths(global, target, name)?;
     }
 
@@ -298,7 +306,7 @@ fn package_by_uid(uid: u32, packages: &[PackageInfo]) -> Option<PackageInfo> {
 fn parse_ps_uid(output: &str) -> Result<u32> {
     let uid = output.trim();
     uid.parse()
-        .map_err(|_| anyhow!("bad uid from ps: {:?}", uid))
+        .map_err(|_| anyhow!("bad uid from ps: {:?} (are you sure pid exists?)", uid))
 }
 
 /// N4: parent directories of absolute `.so` paths in a maps dump, dedup'd, in
@@ -349,11 +357,11 @@ fn parse_ps_name_pids(output: &str, name: &str) -> Vec<u32> {
     pids
 }
 
-fn find_pids_by_name(name: &str) -> Vec<u32> {
+fn find_pids_by_name(name: &str, logger: &crate::logger::Logger) -> Vec<u32> {
     let output = match run_capture("ps", &["-ef", "-o", "name,pid,ppid"]) {
         Ok(out) => out,
         Err(e) => {
-            eprintln!("warn, no running process of {name}: {e}");
+            logger.println(&format!("warn, no running process of {name}: {e}"));
             return Vec::new();
         }
     };
@@ -412,13 +420,42 @@ fn push_unique_u32(list: &mut Vec<u32>, value: u32) {
 /// Dev `root.go:243-248`: a resolved `-n <pkg>` adds its running pids to the
 /// attach pid whitelist, and its uid unless it is the system uid (1000). Pure
 /// so the multi-pid package regression test runs without a device.
-fn apply_package_to_whitelists(target: &mut TargetConfig, info: &PackageInfo, pids: &[u32]) {
+fn apply_package_to_whitelists(
+    target: &mut TargetConfig,
+    info: &PackageInfo,
+    pids: &[u32],
+) -> Result<()> {
+    // F3-13: the `-n` append path bypassed the 1024 CLI cap (`parse_id_list`
+    // enforces `MAX_LIST_COUNT` on `-p`/`-u`); enforce the same bound here
+    // so a package with many processes cannot grow the whitelists unboundedly.
+    let new_pids = pids
+        .iter()
+        .filter(|p| !target.pid_whitelist.contains(p))
+        .count();
+    if target.pid_whitelist.len() + new_pids > crate::config::MAX_LIST_COUNT {
+        bail!(
+            "max PidWhitelist count is {}, provided count:{}",
+            crate::config::MAX_LIST_COUNT,
+            target.pid_whitelist.len() + new_pids
+        );
+    }
+    if info.uid != 1000
+        && !target.uid_whitelist.contains(&info.uid)
+        && target.uid_whitelist.len() >= crate::config::MAX_LIST_COUNT
+    {
+        bail!(
+            "max UidWhitelist count is {}, provided count:{}",
+            crate::config::MAX_LIST_COUNT,
+            target.uid_whitelist.len() + 1
+        );
+    }
     for pid in pids {
         push_unique_u32(&mut target.pid_whitelist, *pid);
     }
     if info.uid != 1000 {
         push_unique_u32(&mut target.uid_whitelist, info.uid);
     }
+    Ok(())
 }
 
 /// Run a command and capture stdout; non-zero exit statuses become errors
@@ -597,7 +634,7 @@ mod tests {
             name: "com.example.app".to_string(),
             uid: 10123,
         };
-        apply_package_to_whitelists(&mut target, &info, &[10, 20, 10]);
+        apply_package_to_whitelists(&mut target, &info, &[10, 20, 10]).unwrap();
         assert_eq!(
             target.pid_whitelist,
             vec![1, 10, 20],
@@ -610,7 +647,7 @@ mod tests {
             name: "com.android.systemui".to_string(),
             uid: 1000,
         };
-        apply_package_to_whitelists(&mut target, &system, &[30]);
+        apply_package_to_whitelists(&mut target, &system, &[30]).unwrap();
         assert_eq!(target.pid_whitelist, vec![1, 10, 20, 30]);
         assert_eq!(target.uid_whitelist, vec![10123]);
     }
@@ -668,8 +705,38 @@ mod tests {
         let mut global = GlobalConfig::default();
         let mut target = TargetConfig::default();
         global.pid = std::process::id().to_string();
-        resolve_target_inner(&mut global, &mut target, Some("")).unwrap();
+        let logger = crate::logger::Logger::new("");
+        resolve_target_inner(&mut global, &mut target, Some(""), &logger).unwrap();
         assert_eq!(target.pid, u64::from(std::process::id()));
+    }
+
+    /// F3-10: a dead pid anywhere in a `-p` batch aborts the run (the
+    /// `parse_ps_uid` error propagates out of `resolve_target_inner`) — a
+    /// dead pid must not be silently skipped while the live ones attach.
+    #[test]
+    fn resolve_target_dead_pid_in_batch_aborts() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let self_pid = std::process::id();
+        assert_ne!(dead_pid, self_pid);
+
+        let mut global = GlobalConfig {
+            pid: format!("{self_pid},{dead_pid}"),
+            ..Default::default()
+        };
+        let mut target = TargetConfig::default();
+        let logger = crate::logger::Logger::new("");
+        let err = resolve_target_inner(&mut global, &mut target, Some(""), &logger).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bad uid from ps") || msg.contains("run ps failed"),
+            "dead pid must abort with a ps/uid error, got: {msg}"
+        );
     }
 
     /// FIX3 P1-11: `-p` with several pids must resolve and attach ALL of them
@@ -705,7 +772,8 @@ mod tests {
         // Empty packages.list sample: on the host every pid's package lookup
         // misses and warns+continues (Go `root.go:181-184`), so the test
         // observes the resolved whitelist without needing a device.
-        resolve_target_inner(&mut global, &mut target, Some("")).unwrap();
+        let logger = crate::logger::Logger::new("");
+        resolve_target_inner(&mut global, &mut target, Some(""), &logger).unwrap();
         assert_eq!(
             target.pid,
             u64::from(self_pid),

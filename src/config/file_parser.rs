@@ -353,7 +353,12 @@ impl<'de> serde::de::Deserialize<'de> for SyscallFileConfig {
 impl ParamConfig {
     /// Convert ParamConfig to PointArg.
     /// Mirrors `ParamConfig.GetPointArg()` in config_file.go:45-210.
-    pub fn get_point_arg(&self, arg_index: u32, point_type: u32) -> Result<PointArg> {
+    pub fn get_point_arg(
+        &self,
+        arg_index: u32,
+        point_type: u32,
+        logger: &crate::logger::Logger,
+    ) -> Result<PointArg> {
         // Default parameter name: a0, a1, a2, ...
         let arg_name = if self.name.is_empty() {
             format!("a{}", arg_index)
@@ -480,7 +485,7 @@ impl ParamConfig {
                 // params in the aarch64 table, 2 in aarch32), so an error here
                 // would make the embedded table unloadable (verified: a reject
                 // breaks 20 table tests).
-                warn_flags_format_once(&self.format);
+                warn_flags_format_once(&self.format, logger);
             }
             "" => {
                 // No format specified
@@ -591,7 +596,7 @@ fn compile_read_op(read_op_str: &str, point_arg: &mut PointArg) -> Result<()> {
 /// Warn that a flags format renders as a plain integer (H15), once per
 /// format per process. Returns true when this call actually warned (false
 /// when the format was already warned about).
-fn warn_flags_format_once(format: &str) -> bool {
+fn warn_flags_format_once(format: &str, logger: &crate::logger::Logger) -> bool {
     use std::sync::Mutex;
     static WARNED_FORMATS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut warned = WARNED_FORMATS.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,7 +604,9 @@ fn warn_flags_format_once(format: &str) -> bool {
         return false;
     }
     warned.push(format.to_string());
-    eprintln!("warning: flags format '{format}' is not implemented, rendering as integer");
+    logger.println(&format!(
+        "warning: flags format '{format}' is not implemented, rendering as integer"
+    ));
     true
 }
 
@@ -758,7 +765,7 @@ mod tests {
         ensure_init();
         for (size, expected) in [("010", 8), ("0x100", 256), ("10", 10)] {
             let pa = param("buf", size, "")
-                .get_point_arg(1, EBPF_SYS_ENTER)
+                .get_point_arg(1, EBPF_SYS_ENTER, &crate::logger::Logger::new(""))
                 .unwrap();
             assert_eq!(
                 crate::argtype::get_arg_type(pa.type_index).size,
@@ -774,7 +781,7 @@ mod tests {
         ensure_init();
         for (size, expected) in [("0x4", 4), ("010", 8)] {
             let pa = param("int_arr", size, "")
-                .get_point_arg(0, EBPF_SYS_ENTER)
+                .get_point_arg(0, EBPF_SYS_ENTER, &crate::logger::Logger::new(""))
                 .unwrap();
             assert_eq!(
                 crate::argtype::get_arg_type(pa.type_index).array_len,
@@ -795,10 +802,16 @@ mod tests {
     #[test]
     fn flags_format_warns_once_and_still_loads_as_integer() {
         ensure_init();
-        assert!(warn_flags_format_once("access_flags_probe_only"));
-        assert!(!warn_flags_format_once("access_flags_probe_only"));
+        assert!(warn_flags_format_once(
+            "access_flags_probe_only",
+            &crate::logger::Logger::new("")
+        ));
+        assert!(!warn_flags_format_once(
+            "access_flags_probe_only",
+            &crate::logger::Logger::new("")
+        ));
         let pa = param("int", "", "inotify_flags")
-            .get_point_arg(0, EBPF_SYS_ENTER)
+            .get_point_arg(0, EBPF_SYS_ENTER, &crate::logger::Logger::new(""))
             .unwrap();
         assert_eq!(pa.type_index, INT);
     }

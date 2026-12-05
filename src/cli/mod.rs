@@ -104,7 +104,7 @@ pub fn start() -> i32 {
     let mut global = GlobalConfig::from(&cli);
     let mut target = TargetConfig::default();
 
-    if let Err(e) = root::persistent_pre_run(&mut global, &mut target) {
+    if let Err(e) = root::persistent_pre_run(&mut global, &mut target, &logger) {
         logger.println(&format!("Error: {e}"));
         return EXIT_USAGE;
     }
@@ -140,8 +140,8 @@ fn run_func(
 
     // Load the syscall point table once (embedded, or `-c/--config` override —
     // report W16) and resolve `-s/--no-syscall` against it.
-    let mut table =
-        syscall_cmd::load_point_table(global).map_err(|e| RunError::Usage(e.to_string()))?;
+    let mut table = syscall_cmd::load_point_table(global, logger)
+        .map_err(|e| RunError::Usage(e.to_string()))?;
 
     // Round 11 / P1: parse `-w` points and dispatch `]s`/`]ss` bindings into
     // the syscall table *before* selection — Go's order is `LoadConfig`,
@@ -453,6 +453,7 @@ fn wait_for_module_completions(
     rx: mpsc::Receiver<(String, Option<String>)>,
     handles: &mut Vec<(String, std::thread::JoinHandle<()>)>,
     interrupted: &AtomicBool,
+    logger: &crate::logger::Logger,
 ) -> Result<(), RunError> {
     loop {
         if interrupted.load(Ordering::SeqCst) {
@@ -463,7 +464,7 @@ fn wait_for_module_completions(
             #[cfg(test)]
             INTERRUPT_DRAIN_REPORTED.fetch_add(queued.len() as u64, Ordering::SeqCst);
             for text in queued {
-                eprintln!("{text}");
+                logger.println(&text);
             }
             break Ok(());
         }
@@ -669,7 +670,7 @@ fn run_modules(
     // The loop breaks with the outcome; the warning prints before returning
     // it, whether the run succeeded or failed (a failing run loses logs too,
     // and that is when the warning matters most).
-    let mut outcome = wait_for_module_completions(rx, &mut handles, &INTERRUPTED);
+    let mut outcome = wait_for_module_completions(rx, &mut handles, &INTERRUPTED, logger);
     // Round 14 (R14-5/R14-2): the loop broke on one of the three outcomes
     // above; join every module thread before the final warning so the dropped-
     // lines count (and the shutdown summaries) are final — see the path-by-
@@ -1056,7 +1057,8 @@ mod tests {
         drop(tx);
         let interrupted = AtomicBool::new(false);
         let start = std::time::Instant::now();
-        let outcome = wait_for_module_completions(rx, &mut handles, &interrupted);
+        let logger = crate::logger::Logger::new("");
+        let outcome = wait_for_module_completions(rx, &mut handles, &interrupted, &logger);
         let elapsed = start.elapsed();
         let err = outcome.unwrap_err();
         let msg = err.message();
@@ -1147,7 +1149,8 @@ mod tests {
             ("SyscallMod".to_string(), second),
         ];
         let interrupted = AtomicBool::new(false);
-        let err = wait_for_module_completions(rx, &mut handles, &interrupted).unwrap_err();
+        let logger = crate::logger::Logger::new("");
+        let err = wait_for_module_completions(rx, &mut handles, &interrupted, &logger).unwrap_err();
         let msg = err.message();
         assert!(msg.contains("StackMod"), "{msg}");
         assert!(msg.contains("SyscallMod"), "{msg}");
@@ -1197,7 +1200,8 @@ mod tests {
         let interrupted = AtomicBool::new(true);
         let mut handles = Vec::new();
         let before = INTERRUPT_DRAIN_REPORTED.load(Ordering::SeqCst);
-        let result = wait_for_module_completions(rx, &mut handles, &interrupted);
+        let logger = crate::logger::Logger::new("");
+        let result = wait_for_module_completions(rx, &mut handles, &interrupted, &logger);
         assert!(result.is_ok());
         assert_eq!(
             INTERRUPT_DRAIN_REPORTED.load(Ordering::SeqCst) - before,

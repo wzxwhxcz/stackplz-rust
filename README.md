@@ -37,7 +37,7 @@
 | **资产嵌入** | `go-bindata` | `include_bytes!` | 编译期嵌入 |
 | **配置解析** | `encoding/json` | `serde` + `serde_json` | 强类型安全 |
 | **ELF 解析** | `ebpfmanager` 内部 | `object` crate | 跨平台支持 |
-| **eBPF C 源** | dev 分支 | **12/19 逐字节相同**；6 个文件承载两轮有意修复，1 个（`common/arch.h`）删死宏 | 修复点均为有意偏差 |
+| **eBPF C 源** | dev 分支 | **11/19 逐字节相同**；6 个文件承载两轮有意修复，1 个（`common/arch.h`）删死宏 | 修复点均为有意偏差 |
 | **内存安全** | ⚠️ 运行时检查 | ✅ 编译期保证 | 零 null 指针 |
 | **并发安全** | ⚠️ 运行时检查 | ✅ Send/Sync 编译期保证 | 零数据竞争 |
 | **单元测试** | ❌ 未知 | ✅ 319 个（267+31+21） | 高质量保证 |
@@ -52,7 +52,7 @@ stackplz-rust/
 ├── Cargo.toml              # 依赖配置 (libbpf-rs 0.27.0 + clap 4.5 + serde)
 ├── build.rs                # 构建脚本：clang 编译 eBPF C -> .o
 ├── build_env.sh            # 环境准备：libbpf + bpftool + BTF
-├── ebpf/                   # eBPF C 源码（dev 基线；19 个文件中 12 个逐字节相同）
+├── ebpf/                   # eBPF C 源码（dev 基线；19 个文件中 11 个逐字节相同）
 │   ├── stack.c             # uprobe handler (probe_stack_0..5)
 │   ├── syscall.c           # raw_tracepoint/sys_enter + sys_exit
 │   ├── perf_mmap.c         # perf_mmap 事件监控

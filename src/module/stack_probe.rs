@@ -23,6 +23,13 @@ use libbpf_rs::MapCore;
 /// Module name. Mirrors `MODULE_NAME_STACK`.
 pub const NAME: &str = super::MODULE_NAME_STACK;
 
+/// Raw tracepoints the stack module attaches alongside its uprobes, so
+/// children forked after start enter `child_parent_map`. The list is host-
+/// testable so a regression here is caught without loading eBPF.
+fn attach_tracepoint_names() -> &'static [&'static str] {
+    &["raw_tracepoint__sched_process_fork"]
+}
+
 pub struct StackProbeModule {
     pub probe: ProbeConfig,
     /// Parsed hook points (from `-w`). Empty for `--symbol`/`--config` mode.
@@ -293,6 +300,19 @@ impl StackProbeModule {
             return Err(anyhow!("{NAME}: no uprobe programs attached"));
         }
 
+        // Attach the fork raw tracepoint so children forked after start enter
+        // `child_parent_map` (`should_trace` otherwise fails them and uprobe
+        // events are dropped under pid-only `-p` filtering). Same `links` vec
+        // keeps the link alive until polling ends.
+        for &prog_name in attach_tracepoint_names() {
+            let prog = obj
+                .progs_mut()
+                .find(|p| p.name() == prog_name)
+                .ok_or_else(|| anyhow!("{prog_name} program not found"))?;
+            links.push(prog.attach()?);
+            logger.println(&format!("{NAME}\tattached {prog_name}"));
+        }
+
         // 5. Poll the events perf buffer.
         logger.println(&format!("{NAME}\tpolling events (attached={attached})..."));
 
@@ -300,9 +320,11 @@ impl StackProbeModule {
         // We share them via Arc so the closure can read them.
         let hook_points = Arc::new(self.hook_points);
         let render_logger = logger.clone();
-        // Round 11 / Q1: the global `--dumphex` flag, copied out so the
-        // `move` callback below can carry it without moving `conf`.
-        let dump_hex = conf.dump_hex;
+        // FIX4 item 2: the nine Go output flags, one carrier, copied out so
+        // the `move` callback below can carry it without moving `conf`
+        // (RenderOptions: Clone). Round 11 / Q1's `dump_hex` copy is now
+        // the `dump_hex` field inside this carrier.
+        let render_opts = conf.render.clone();
 
         let events_map = obj
             .maps()
@@ -326,7 +348,7 @@ impl StackProbeModule {
         let pb = libbpf_rs::PerfBufferBuilder::new(&events_map)
             .pages(pages)
             .sample_cb(move |_cpu: i32, data: &[u8]| {
-                match render_uprobe_event(data, &hook_points, dump_hex) {
+                match render_uprobe_event(data, &hook_points, &render_opts) {
                     Ok((line, pid)) => {
                         render_logger.println(&line);
                         {
@@ -452,15 +474,16 @@ fn join_ids(ids: &[u32]) -> String {
 /// event pid (`EventContext.pid`) for `--auto` resume (round 7 / F4).
 /// Non-uprobe records carry pid 0, which never resumes.
 ///
-/// `dump_hex` is the global `--dumphex` flag from `StackConfig` (round 11 /
-/// Q1); the caller reads it off `self.effective_stack_config()`.
+/// `render_opts` is the nine-Go-output-flags carrier from `StackConfig`
+/// (FIX4 item 2; round 11 / Q1's `dump_hex` is the `dump_hex` field inside
+/// it); the caller reads it off `self.effective_stack_config()`.
 ///
 /// Mirrors `UprobeEvent.ParseContext` + `String()` in Go.
 #[cfg(target_os = "linux")]
 fn render_uprobe_event(
     raw: &[u8],
     hook_points: &[UprobeArgs],
-    dump_hex: bool,
+    render_opts: &crate::config::RenderOptions,
 ) -> Result<(String, u32)> {
     use crate::contract::decode::{decode_perf_record, PerfRecord};
 
@@ -471,7 +494,8 @@ fn render_uprobe_event(
             let point = hook_points
                 .get(e.point_key as usize)
                 .ok_or_else(|| anyhow!("point_key {} out of range", e.point_key))?;
-            let line = crate::event::render::render_uprobe_event(&mut e, point, dump_hex)?;
+            let line =
+                crate::event::render::render_uprobe_event_with_options(&mut e, point, render_opts)?;
             Ok((line, pid))
         }
         _ => bail!(
@@ -867,7 +891,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn foreign_syscall_record_fails_in_uprobe_stream() {
         let raw = foreign_raw_record(456, 63); // SYSCALL_ENTER, sysno 63
-        let err = render_uprobe_event(&raw, &[], false).unwrap_err();
+        let err =
+            render_uprobe_event(&raw, &[], &crate::config::RenderOptions::default()).unwrap_err();
         assert!(format!("{err:#}").contains("non-uprobe event"), "{err:#}");
     }
 
@@ -885,5 +910,13 @@ mod tests {
             format!("{err:#}").contains("uprobe event in the syscall stream"),
             "{err:#}"
         );
+    }
+
+    /// FIX4-A: the stack module's attach list must include the fork raw
+    /// tracepoint. If it ever disappears, children forked after start are
+    /// dropped under pid-only `-p` filtering again.
+    #[test]
+    fn attach_list_includes_fork_tracepoint() {
+        assert!(attach_tracepoint_names().contains(&"raw_tracepoint__sched_process_fork"));
     }
 }

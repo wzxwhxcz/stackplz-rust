@@ -44,6 +44,10 @@ pub struct SyscallConfig {
     pub sys_whitelist: Vec<u32>,
     pub sys_blacklist: Vec<u32>,
     pub dump_hex: bool,
+    /// FIX4 item 2: the nine Go output flags as one render carrier
+    /// (`config/global.rs::RenderOptions`, mirroring Go `ModuleConfig`'s
+    /// render fields). The perf callback reads it when rendering each event.
+    pub render: crate::config::RenderOptions,
 }
 
 impl SyscallConfig {
@@ -88,6 +92,7 @@ impl SyscallConfig {
             sys_whitelist: Vec::new(),
             sys_blacklist: Vec::new(),
             dump_hex: false,
+            render: crate::config::RenderOptions::default(),
         }
     }
 

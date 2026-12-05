@@ -1152,7 +1152,7 @@ fn identical_ebpf_sources_match_the_upstream_hash_lock() {
             actual, expected,
             "ebpf/{rel} no longer matches upstream dev 62fc9e8:\n  expected {expected}\n  actual   {actual}\n\
              This file is one of the 11 IDENTICAL sources. Restore it byte-for-byte; if the \
-             change is intentional, update IDENTICAL_EBPF_SOURCES and the README 11/8 split \
+             change is intentional, update IDENTICAL_EBPF_SOURCES and the README 11/19 split \
              together with a note in DONE.md"
         );
     }

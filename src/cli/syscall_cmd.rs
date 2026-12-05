@@ -27,7 +27,10 @@ use std::sync::Arc;
 /// config joins the table and `GetSyscallPointByName`/`GetSyscallPointByNR`
 /// return the first match. This is what makes the `--config` flag real
 /// (report W16: the old code stored the path and never loaded it).
-pub fn load_point_table(global: &GlobalConfig) -> Result<SyscallPointTable> {
+pub fn load_point_table(
+    global: &GlobalConfig,
+    logger: &crate::logger::Logger,
+) -> Result<SyscallPointTable> {
     crate::argtype::init_argtypes();
 
     let mut merged: Option<SyscallPointTable> = None;
@@ -55,7 +58,7 @@ pub fn load_point_table(global: &GlobalConfig) -> Result<SyscallPointTable> {
         } else {
             text
         };
-        let table = SyscallPointTable::from_json_str(&text)
+        let table = SyscallPointTable::from_json_str_with_logger(&text, logger)
             .with_context(|| format!("failed to load syscall table {path}"))?;
         match &mut merged {
             Some(m) => m.merge_first_wins(&table),
@@ -70,7 +73,7 @@ pub fn load_point_table(global: &GlobalConfig) -> Result<SyscallPointTable> {
 
     match merged {
         Some(t) => Ok(t),
-        None => SyscallPointTable::embedded(),
+        None => SyscallPointTable::embedded_with_logger(logger),
     }
 }
 
@@ -89,6 +92,9 @@ pub fn build_config(
 
     conf.debug = global.debug;
     conf.dump_hex = global.dump_hex;
+    // FIX4 item 2: the nine Go output flags, one carrier (Go
+    // `InitCommonConfig` copies the same fields into `ModuleConfig`).
+    conf.render = crate::config::RenderOptions::from_global(global);
     conf.auto_resume = global.auto_resume;
     conf.full_tname = global.full_tname;
     conf.buffer_mb = global.buffer;
@@ -207,7 +213,7 @@ mod tests {
     /// which is what makes the point-args maps non-empty (report W1).
     #[test]
     fn default_table_is_the_embedded_dev_table() {
-        let table = load_point_table(&global()).unwrap();
+        let table = load_point_table(&global(), &crate::logger::Logger::new("")).unwrap();
         assert!(
             table.len() > 250,
             "embedded table has {} points",
@@ -237,7 +243,7 @@ mod tests {
 
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert_eq!(table.len(), 1);
         assert_eq!(table.by_name("custom_call").map(|p| p.nr), Some(999));
         let _ = std::fs::remove_dir_all(&dir);
@@ -264,7 +270,7 @@ mod tests {
             p1.to_string_lossy().into_owned(),
             p2.to_string_lossy().into_owned(),
         ];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert_eq!(table.len(), 2);
         assert_eq!(table.by_name("call_one").map(|p| p.nr), Some(998));
         assert_eq!(table.by_name("call_two").map(|p| p.nr), Some(997));
@@ -293,7 +299,7 @@ mod tests {
             p1.to_string_lossy().into_owned(),
             p2.to_string_lossy().into_owned(),
         ];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert_eq!(table.len(), 1, "duplicate nr/name: first wins, no error");
         let point = table.by_name("custom_call").unwrap();
         assert_eq!(point.nr, 999);
@@ -307,7 +313,7 @@ mod tests {
     fn missing_config_file_is_an_error() {
         let mut global = global();
         global.config_files = vec!["/nonexistent/syscall.json".to_string()];
-        assert!(load_point_table(&global).is_err());
+        assert!(load_point_table(&global, &crate::logger::Logger::new("")).is_err());
     }
 
     /// R26-S1: a typo in `type` must error via `SyscallPointTable::from_json_str`
@@ -324,7 +330,7 @@ mod tests {
         .unwrap();
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let err = load_point_table(&global).unwrap_err();
+        let err = load_point_table(&global, &crate::logger::Logger::new("")).unwrap_err();
         assert!(
             format!("{err:#}").contains("unexpected syscall config type"),
             "{err:#}"
@@ -342,7 +348,7 @@ mod tests {
         std::fs::write(&path, r#"{"points":[{"nr":999,"name":"custom_call"}]}"#).unwrap();
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let err = load_point_table(&global).unwrap_err();
+        let err = load_point_table(&global, &crate::logger::Logger::new("")).unwrap_err();
         assert!(format!("{err:#}").contains("type"), "{err:#}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -361,7 +367,7 @@ mod tests {
         .unwrap();
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert!(
             table.len() > 250,
             "embedded table fallback: {} points",
@@ -380,7 +386,7 @@ mod tests {
         std::fs::write(&path, r#"{"library_dirs":[], "libs":[]}"#).unwrap();
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert!(
             table.len() > 250,
             "embedded table fallback: {} points",
@@ -405,7 +411,7 @@ mod tests {
         .unwrap();
         let mut global = global();
         global.config_files = vec![path.to_string_lossy().into_owned()];
-        let table = load_point_table(&global).unwrap();
+        let table = load_point_table(&global, &crate::logger::Logger::new("")).unwrap();
         assert_eq!(table.len(), 1);
         assert!(table.by_name("custom_call").is_some());
         let _ = std::fs::remove_dir_all(&dir);

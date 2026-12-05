@@ -477,7 +477,9 @@ impl SyscallTracepointModule {
         // The renderer needs the point table to turn a decoded record into the
         // dev-format line (`argtype`-aware, not the raw `Debug` dump).
         let point_table = Arc::new(self.conf.point_table.clone());
-        let dump_hex = self.conf.dump_hex;
+        // FIX4 item 2: the nine Go output flags, one carrier, cloned into
+        // the `move` perf callback below (RenderOptions: Clone).
+        let render_opts = self.conf.render.clone();
         let logger_clone = Arc::clone(&logger);
         // Round 7 / F4 / G3: before `--auto` resumes the event pid, record it
         // as stopped when the kill signal is SIGSTOP (Go `event_context.go:185`
@@ -498,7 +500,11 @@ impl SyscallTracepointModule {
                 }
             };
             let pid = decoded.context().pid;
-            match crate::event::render::render_syscall_event(&point_table, &mut decoded, dump_hex) {
+            match crate::event::render::render_syscall_event_with_options(
+                &point_table,
+                &mut decoded,
+                &render_opts,
+            ) {
                 Ok(line) => {
                     logger_clone.println(&line);
                     {
@@ -566,6 +572,8 @@ impl SyscallTracepointModule {
 /// nothing truthful to print here.
 pub(crate) fn account_lost(total: &AtomicU64, logger: &Logger, name: &str, cpu: i32, count: u64) {
     total.fetch_add(count, Ordering::Relaxed);
+    // F3-11: Go prints `record.RecordType` here, but libbpf-rs 0.27's lost
+    // callback carries no record type, so there is nothing truthful to add.
     logger.println(&format!("{name}\tlost {count} samples on CPU {cpu}"));
 }
 

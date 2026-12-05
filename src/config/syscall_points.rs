@@ -74,7 +74,10 @@ pub struct SyscallPoint {
 impl SyscallPoint {
     /// Mirrors `SyscallConfig.Parse_FileConfig` (`config_module.go:518-556`)
     /// for a single point.
-    pub fn from_config(config: &SyscallPointConfig) -> Result<Self> {
+    pub fn from_config(
+        config: &SyscallPointConfig,
+        logger: &crate::logger::Logger,
+    ) -> Result<Self> {
         let mut enter_point_args: Vec<PointArg> = Vec::new();
         let mut exit_point_args: Vec<PointArg> = Vec::new();
 
@@ -84,7 +87,7 @@ impl SyscallPoint {
                 // only, at no register (REG_ARM64_MAX makes `get_op_list()`
                 // return an empty op list, i.e. "no argument read").
                 let point_arg = param
-                    .get_point_arg(REG_ARM64_MAX, EBPF_SYS_EXIT)
+                    .get_point_arg(REG_ARM64_MAX, EBPF_SYS_EXIT, logger)
                     .with_context(|| {
                         format!("parse ret of syscall {} ({})", config.nr, config.point.name)
                     })?;
@@ -105,7 +108,7 @@ impl SyscallPoint {
             };
 
             let point_arg = param
-                .get_point_arg(arg_index as u32, point_type)
+                .get_point_arg(arg_index as u32, point_type, logger)
                 .with_context(|| {
                     format!(
                         "parse param {} of syscall {} ({})",
@@ -206,7 +209,15 @@ impl SyscallPointTable {
     /// Parse one JSON table. `dump_hex` / `color` are the global output flags
     /// that upstream bakes into every argument type at parse time
     /// (`config_module.go:543-544`).
+    /// Test-facing wrapper: parses a table with a default (stdout) Logger.
+    /// Production loaders use [`SyscallPointTable::from_json_str_with_logger`].
+    #[cfg(test)]
     pub fn from_json_str(text: &str) -> Result<Self> {
+        let logger = crate::logger::Logger::new("");
+        Self::from_json_str_with_logger(text, &logger)
+    }
+
+    pub fn from_json_str_with_logger(text: &str, logger: &crate::logger::Logger) -> Result<Self> {
         let file: SyscallFileConfig =
             serde_json::from_str(text).context("failed to parse syscall point table JSON")?;
         if file.base.config_type != "syscall" {
@@ -223,7 +234,7 @@ impl SyscallPointTable {
         // syscall_select::select). Same first-wins per key as
         // `merge_first_wins`.
         for config in &file.points {
-            let point = SyscallPoint::from_config(config)?;
+            let point = SyscallPoint::from_config(config, logger)?;
             let nr_taken = by_nr.contains_key(&point.nr);
             let name_taken = by_name.contains_key(&point.name);
             if nr_taken && name_taken {
@@ -247,8 +258,16 @@ impl SyscallPointTable {
     }
 
     /// The table embedded in the binary for the target architecture.
+    /// Test-facing wrapper (default Logger); production loaders use
+    /// [`SyscallPointTable::embedded_with_logger`].
+    #[cfg(test)]
     pub fn embedded() -> Result<Self> {
-        Self::from_json_str(arch_config_json())
+        let logger = crate::logger::Logger::new("");
+        Self::embedded_with_logger(&logger)
+    }
+
+    pub fn embedded_with_logger(logger: &crate::logger::Logger) -> Result<Self> {
+        Self::from_json_str_with_logger(arch_config_json(), logger)
     }
 
     pub fn points(&self) -> &[SyscallPoint] {

@@ -919,7 +919,9 @@ fn find_ret(lib_path: &str, sym_offset: u64, sym_size: u64) -> Result<String> {
     let mut file = std::fs::File::open(lib_path)?;
     file.seek(SeekFrom::Start(sym_offset))?;
     let mut buf = vec![0u8; sym_size as usize];
-    file.read_exact(&mut buf)?;
+    // Go's FindRet does a single Read and proceeds on a short read (only
+    // errors if Read errors); match that instead of read_exact.
+    file.read(&mut buf)?;
     const RET: &[u8; 4] = &[0xC0, 0x03, 0x5F, 0xD6];
     Ok(find_ins(sym_offset, &buf, RET))
 }

@@ -42,7 +42,7 @@ pub use complex_types::{
 };
 
 // Re-export the userspace value parser.
-pub use parse::{parse_point_arg, parse_value};
+pub use parse::{parse_point_arg, parse_point_arg_json, parse_value};
 
 // Re-export the 34 singleton index accessors.
 pub use op::{

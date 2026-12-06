@@ -63,6 +63,110 @@ pub fn parse_point_arg(
         .with_context(|| format!("argument {:?} (type {:?})", point_arg.name, at.name))
 }
 
+/// JSON variant of [`parse_point_arg`]: returns the rendered string (same as
+/// [`parse_point_arg`]) plus the Go-shaped `arg_value` JSON value. Buffer
+/// argtypes emit Go's `{"ptr","ptr_value"}` object (mirrors
+/// `ARG_BUFFER.ParseArg(..., true)`); scalars, pointers, strings, arrays and
+/// structs stay strings, exactly like Go's scalar `ParseJson` methods
+/// (`ARG_PTR.ParseJson` explicitly returns its `Parse()` string).
+pub fn parse_point_arg_json(
+    point_arg: &PointArg,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+    render_point: u32,
+    dump_hex: bool,
+) -> Result<(String, serde_json::Value)> {
+    let at = try_get_arg_type(point_arg.type_index).ok_or_else(|| {
+        anyhow!(
+            "unknown argtype (type_index={}) for argument {:?}",
+            point_arg.type_index,
+            point_arg.name
+        )
+    })?;
+    let parse_more = point_arg.point_type == EBPF_SYS_ALL || point_arg.point_type == render_point;
+    parse_value_json(&at, ptr, cur, parse_more, dump_hex)
+        .with_context(|| format!("argument {:?} (type {:?})", point_arg.name, at.name))
+}
+
+/// JSON variant of [`parse_value`]: returns the rendered string plus the Go
+/// `arg_value` JSON value. Only buffer argtypes produce objects in this pass;
+/// arrays match Go's `ARG_ARRAY.ParseJson` fallback (string) for arrays
+/// without a `ParseImpl`, and structs stay strings.
+fn parse_value_json(
+    at: &ArgType,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+    parse_more: bool,
+    dump_hex: bool,
+) -> Result<(String, serde_json::Value)> {
+    match at.base_type {
+        TYPE_INT | TYPE_INT8 | TYPE_INT16 | TYPE_INT32 | TYPE_INT64 | TYPE_UINT | TYPE_UINT8
+        | TYPE_UINT16 | TYPE_UINT32 | TYPE_UINT64 => {
+            let text = render::format_num(at.base_type, at.format_type, ptr);
+            Ok((text.clone(), serde_json::Value::String(text)))
+        }
+        // `ARG_PTR.ParseJson` returns the `Parse()` string.
+        TYPE_POINTER => {
+            let text = parse_pointer(at, ptr, cur, parse_more, dump_hex)?;
+            Ok((text.clone(), serde_json::Value::String(text)))
+        }
+        TYPE_STRING => {
+            if !parse_more {
+                let text = render::format_ptr(ptr);
+                return Ok((text.clone(), serde_json::Value::String(text)));
+            }
+            let (_, _, payload) = cur.next_length_prefixed()?;
+            let text = match at.name.as_str() {
+                "string16" | "il2cpp_string" => render::format_string16(payload),
+                _ => render::format_string(payload),
+            };
+            let text = render::format_ptr(ptr) + &text;
+            Ok((text.clone(), serde_json::Value::String(text)))
+        }
+        // Go `ARG_BUFFER.ParseArg(..., true)`: `!parse_more` →
+        // `{"ptr":"0x…"}`; `parse_more` → `{"ptr","ptr_value"}` with the
+        // embedded `Arg_buffer.MarshalJSON` (`config_struct.go:118-148`):
+        // `save_index`, `save_len`, `buffer` = `PrettyByteSlice(payload)`.
+        TYPE_BUFFER => {
+            if !parse_more {
+                let text = render::format_ptr(ptr);
+                let json = serde_json::json!({"ptr": format!("0x{ptr:x}")});
+                return Ok((text, json));
+            }
+            let (idx, len, payload) = cur.next_length_prefixed()?;
+            let text =
+                render::format_ptr(ptr) + &render::format_buffer(payload, dump_hex || at.dump_hex);
+            let mut inner = serde_json::Map::new();
+            inner.insert("save_index".to_string(), serde_json::json!(idx));
+            inner.insert("save_len".to_string(), serde_json::json!(len));
+            inner.insert(
+                "buffer".to_string(),
+                serde_json::Value::String(pretty_byte_slice(payload)),
+            );
+            let json = serde_json::json!({
+                "ptr": format!("0x{ptr:x}"),
+                "ptr_value": serde_json::Value::Object(inner),
+            });
+            Ok((text, json))
+        }
+        // Go `ARG_ARRAY.ParseJson` falls back to `Parse()` (string) when
+        // `ParseImpl == nil`; numeric arrays here stay strings.
+        TYPE_ARRAY => {
+            let text = parse_array(at, ptr, cur, parse_more)?;
+            Ok((text.clone(), serde_json::Value::String(text)))
+        }
+        // Structs stay strings (see the fn-level comment).
+        TYPE_STRUCT => {
+            let text = parse_struct(at, ptr, cur, parse_more, dump_hex)?;
+            Ok((text.clone(), serde_json::Value::String(text)))
+        }
+        other => Err(anyhow!(
+            "unknown argtype base_type {other} for type {:?}",
+            at.name
+        )),
+    }
+}
+
 /// Dispatch one value by its argtype, mirroring Go's concrete-type switch.
 pub fn parse_value(
     at: &ArgType,

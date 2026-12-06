@@ -272,6 +272,24 @@ impl StackProbeModule {
         // `bpf_link__destroy`, so a per-iteration local would detach the uprobe
         // immediately. A Vec (not mem::forget) also detaches them on `?` unwind.
         let mut links = Vec::with_capacity(self.hook_points.len());
+
+        // Attach the fork raw tracepoint BEFORE the uprobes, so children forked
+        // during uprobe attach are already in `child_parent_map` (`should_trace`
+        // otherwise fails them and uprobe events are dropped under pid-only
+        // `-p` filtering). Go attaches the syscall module's fork probe before the
+        // stack module's uprobes (`user/module/syscall.go` probe list order +
+        // `cli/cmd/root.go` module start order). Same `links` vec keeps the link
+        // alive until polling ends.
+        for &prog_name in attach_tracepoint_names() {
+            let prog = obj
+                .progs_mut()
+                .find(|p| p.name() == prog_name)
+                .ok_or_else(|| anyhow!("{prog_name} program not found"))?;
+            links.push(prog.attach()?);
+            logger.println(&format!("{NAME}\tattached {prog_name}"));
+        }
+
+        let mut attached = 0usize;
         for (i, target) in targets.iter().enumerate() {
             // `ebpf/stack.c` defines `probe_stack_<i>` only for `i < 6`, so a
             // point beyond that has no program to attach.
@@ -290,27 +308,14 @@ impl StackProbeModule {
 
             let attach_offset = target.1;
             links.push(prog.attach_uprobe(false, -1, attach_path, attach_offset as usize)?);
+            attached += 1;
             logger.println(&format!(
                 "{NAME}\tattached {prog_name} to {attach_path} at offset 0x{attach_offset:x}"
             ));
         }
 
-        let attached = links.len();
         if attached == 0 {
             return Err(anyhow!("{NAME}: no uprobe programs attached"));
-        }
-
-        // Attach the fork raw tracepoint so children forked after start enter
-        // `child_parent_map` (`should_trace` otherwise fails them and uprobe
-        // events are dropped under pid-only `-p` filtering). Same `links` vec
-        // keeps the link alive until polling ends.
-        for &prog_name in attach_tracepoint_names() {
-            let prog = obj
-                .progs_mut()
-                .find(|p| p.name() == prog_name)
-                .ok_or_else(|| anyhow!("{prog_name} program not found"))?;
-            links.push(prog.attach()?);
-            logger.println(&format!("{NAME}\tattached {prog_name}"));
         }
 
         // 5. Poll the events perf buffer.

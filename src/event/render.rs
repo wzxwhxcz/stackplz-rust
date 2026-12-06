@@ -27,6 +27,7 @@ use anyhow::{anyhow, bail, Result};
 
 use crate::argtype::parse_point_arg;
 use crate::argtype::render::b2s_trim;
+use crate::argtype::try_get_arg_type;
 use crate::config::point_arg::EBPF_UPROBE_ENTER;
 use crate::config::point_arg::{PointArg, UprobeArgs, EBPF_SYS_ENTER, EBPF_SYS_EXIT};
 use crate::config::syscall_points::SyscallPointTable;
@@ -34,7 +35,7 @@ use crate::config::RenderOptions;
 use crate::contract::args::ArgsCursor;
 use crate::contract::decode::{PerfRecord, UprobeEnterEvent};
 use crate::contract::types::EventContext;
-use crate::util::reg::parse_reg;
+use crate::util::reg::{parse_reg, ParseRegError};
 
 /// The leading `Arg_reg` TLV is `[u8 index][u64 value]` — 9 bytes on the wire,
 /// so the cursor's `next_raw_borrow` (which takes the payload size after the
@@ -65,14 +66,16 @@ pub fn uuid_with_options(ctx: &EventContext, opts: &RenderOptions) -> String {
 /// `--getoff`: the `(offset)` suffix Go appends to `LR:0x%x` / `PC:0x%x`
 /// (`event_raw_syscalls.go:145-148`, `event_uprobe.go:133-136`). The offset
 /// comes from `/proc/{pid}/maps` via [`parse_reg`] (Go
-/// `maps_helper.GetOffset`); when the address is in no segment Go returns
-/// `UNNKOWN + 0x<addr>` (spelling as in Go) and this does the same.
+/// `maps_helper.GetOffset`). FIX5 item 3: Go distinguishes no-maps
+/// (`UNNKOWN + 0x<addr>`, spelling as in Go) from has-maps-no-match
+/// (`NOTFOUND + 0x<addr>`, `event_mmap2.go:378-407`).
 /// NOTE: `parse_reg` re-reads `/proc/{pid}/maps` on every call (Go caches
 /// the pid's maps), so `--getoff` costs two maps reads per rendered event.
 fn offset_suffix(pid: u32, addr: u64) -> String {
     match parse_reg(pid, addr) {
         Ok(info) => format!("({info})"),
-        Err(_) => format!("(UNNKOWN + 0x{addr:x})"),
+        Err(ParseRegError::NoMaps) => format!("(UNNKOWN + 0x{addr:x})"),
+        Err(ParseRegError::NotFound) => format!("(NOTFOUND + 0x{addr:x})"),
     }
 }
 
@@ -80,12 +83,14 @@ fn offset_suffix(pid: u32, addr: u64) -> String {
 /// `GetStackTrace`, `event_context.go:251-264`). Only `lr`/`sp`/`pc` are
 /// resolvable — they are the registers the decoded event carries. `x0`–`x29`
 /// need the full register buffer `--regs` needs (not emitted by the eBPF
-/// side), so those names are skipped; an address that resolves to no segment
-/// is skipped too (Go prints a `ParseReg ... failed` line to stdout and
-/// skips the entry — this skips silently instead of polluting the event
-/// stream). Only enter events carry lr/pc/sp, so syscall-exit never gets
-/// this suffix (Go only calls `GetStackTrace` for `SYSCALL_ENTER` and
-/// uprobe events).
+/// side), so those names are skipped. FIX5 item 3: an address in a live
+/// pid's maps that matches no segment appends `name(0xval UNKNOWN)` (Go's
+/// `ParseReg` returns `("UNKNOWN", nil)` there — see [`ParseRegError`]);
+/// a pid with no maps at all is skipped (Go's `ParseReg` returns an error
+/// and `GetStackTrace` prints `ParseReg ... failed` and skips the entry —
+/// this skips silently instead of polluting the event stream). Only enter
+/// events carry lr/pc/sp, so syscall-exit never gets this suffix (Go only
+/// calls `GetStackTrace` for `SYSCALL_ENTER` and uprobe events).
 fn regs_info_suffix(ctx: &EventContext, lr: u64, sp: u64, pc: u64, reg_name: &str) -> String {
     if reg_name.trim().is_empty() {
         return String::new();
@@ -100,8 +105,10 @@ fn regs_info_suffix(ctx: &EventContext, lr: u64, sp: u64, pc: u64, reg_name: &st
             _ => None,
         };
         if let Some(value) = value {
-            if let Ok(info) = parse_reg(ctx.pid, value) {
-                lines.push(format!("{name}(0x{value:x} {info})"));
+            match parse_reg(ctx.pid, value) {
+                Ok(info) => lines.push(format!("{name}(0x{value:x} {info})")),
+                Err(ParseRegError::NotFound) => lines.push(format!("{name}(0x{value:x} UNKNOWN)")),
+                Err(ParseRegError::NoMaps) => {}
             }
         }
     }
@@ -131,34 +138,97 @@ fn context_json(ctx: &EventContext) -> serde_json::Map<String, serde_json::Value
 }
 
 /// Join `(name, value)` pairs into Go's `(name=value, ...)` shape.
-fn join_point_args(kv: &[(String, String)]) -> String {
+fn join_point_args(kv: &[RenderedPointArg]) -> String {
     let parts: Vec<String> = kv
         .iter()
-        .map(|(name, value)| format!("{name}={value}"))
+        .map(|a| format!("{}={}", a.name, a.value))
         .collect();
     format!("({})", parts.join(", "))
 }
 
+/// One rendered point argument, carrying everything Go's `ParsePointJson`
+/// element needs (`user/config/config_syscall.go:61-86`): the arg name and
+/// register index (from `PointArg`), the save index and raw register value
+/// (from the leading `Arg_reg` TLV), the argtype name, and the rendered
+/// value string.
+///
+/// `arg_value` is the rendered string — that is what Go's `ParseJson`
+/// returns for scalar argtypes (`argtype_base.go`: `ParseJson` returns
+/// `this.Parse(...)`, a string; `ARG_PTR` even carries the comment
+/// "临时写法 保证使用 --json 的时候暂时不出错"). Only buffer/struct/array
+/// argtypes with a `ParseImpl` return a `{"ptr","ptr_value"}` object in Go;
+/// this crate renders those as the same string (see the `--json` note on
+/// [`render_syscall_event_with_options`]).
+pub struct RenderedPointArg {
+    pub name: String,
+    pub reg_index: u32,
+    pub save_index: u8,
+    pub reg_value: u64,
+    pub arg_type: String,
+    pub value: String,
+}
+
 /// `(name, rendered value)` pairs — the shared parse behind
-/// [`render_point_args`] and the `--json` `point_value` object.
+/// [`render_point_args`] and the `--json` `point_value` array.
 fn render_point_args_kv(
     args: &[PointArg],
     cur: &mut ArgsCursor<'_>,
     render_point: u32,
     dump_hex: bool,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<RenderedPointArg>> {
     let mut out = Vec::with_capacity(args.len());
     for pa in args {
-        let (_, reg) = cur.next_raw_borrow(ARG_REG_VALUE_LEN)?;
+        // The leading `Arg_reg` TLV's index byte is Go's `save_index`
+        // (`argtype/config_struct.go:24-27`).
+        let (save_index, reg) = cur.next_raw_borrow(ARG_REG_VALUE_LEN)?;
         // FFI boundary: never panic on a malformed payload; surface as error.
         let ptr = u64::from_le_bytes(
             reg.try_into()
                 .map_err(|_| anyhow!("Arg_reg payload is not 8 bytes"))?,
         );
         let value = parse_point_arg(pa, ptr, cur, render_point, dump_hex)?;
-        out.push((pa.name.clone(), value));
+        // `parse_point_arg` already resolved the type (it errors on an
+        // unknown `type_index`), so this lookup cannot fail here; fall back
+        // to the empty name rather than panicking if it ever does.
+        let arg_type = try_get_arg_type(pa.type_index)
+            .map(|at| at.name)
+            .unwrap_or_default();
+        out.push(RenderedPointArg {
+            name: pa.name.clone(),
+            reg_index: pa.reg_index,
+            save_index,
+            reg_value: ptr,
+            arg_type,
+            value,
+        });
     }
     Ok(out)
+}
+
+/// One `point_value` element, in Go's `ParsePointJson` field order
+/// (`config_syscall.go:61-86`): `arg_name`, `reg_index`, `save_index`,
+/// `reg_value` (hex string), `arg_type`, `arg_value`.
+fn point_arg_json(a: &RenderedPointArg) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    m.insert(
+        "arg_name".to_string(),
+        serde_json::Value::String(a.name.clone()),
+    );
+    m.insert("reg_index".to_string(), serde_json::json!(a.reg_index));
+    m.insert("save_index".to_string(), serde_json::json!(a.save_index));
+    m.insert(
+        "reg_value".to_string(),
+        serde_json::Value::String(format!("0x{:x}", a.reg_value)),
+    );
+    m.insert(
+        "arg_type".to_string(),
+        serde_json::Value::String(a.arg_type.clone()),
+    );
+    m.insert(
+        "arg_value".to_string(),
+        serde_json::Value::String(a.value.clone()),
+    );
+    serde_json::Value::Object(m)
 }
 
 /// `(name=value, ...)` — Go's `ParseEnterPoint` / `ParseExitPoint`.
@@ -201,12 +271,17 @@ pub fn render_syscall_event(
 ///
 /// - `--json`: the `MarshalJSON` shape (`:112-144`) — `event`, the
 ///   `ContextFields`, hex-string `lr`/`sp`/`pc` on enter only, `nr`,
-///   `point_name`, `point_str` and `point_value`, `stack_str`. Divergence:
-///   Go's `point_str` is empty in JSON mode (it calls `ParsePointJson`
-///   instead of `ParseEnterPoint`) and its `point_value` holds typed
-///   values; this crate has no structured arg JSON, so `point_str` carries
-///   the rendered `(name=value, ...)` string and `point_value` maps each
-///   arg name to its rendered string.
+///   `point_name`, `point_str` and `point_value`, `stack_str`. FIX5 item 2:
+///   `point_str` is `""` in JSON mode (Go calls `ParsePointJson` instead of
+///   `ParseEnterPoint`) and `point_value` is an ARRAY of rich objects
+///   (`arg_name`, `reg_index`, `save_index`, `reg_value`, `arg_type`,
+///   `arg_value`), in Go's `ParsePointJson` field order and Go's
+///   `MarshalJSON` key order (`serde_json` `preserve_order`). For scalar
+///   argtypes `arg_value` is the rendered string — that is what Go's
+///   `ParseJson` returns (`argtype_base.go`). Divergence: buffer/struct/
+///   array argtypes with a Go `ParseImpl` return a
+///   `{"ptr","ptr_value"}` object in Go; this crate renders those as the
+///   same string (the structured `ptr_value` object is not implemented).
 /// - `--getoff`: `LR:0x%x(<offset>)` / `PC:0x%x(<offset>)` on enter.
 /// - `--reg`: `, RegsInfo:\n...` after the line on enter only.
 /// - `--showtime`/`--showuid`: the uuid prefix.
@@ -230,8 +305,16 @@ pub fn render_syscall_event_with_options(
             let args_str = join_point_args(&kv);
             let regs_info = regs_info_suffix(&e.context, e.lr, e.sp, e.pc, &opts.reg_name);
             if opts.fmt_json {
-                let mut m = context_json(&e.context);
+                // Go's `SyscallEvent.MarshalJSON` field order
+                // (`event_raw_syscalls.go:99-122`): `event` first, then the
+                // `ContextFields` (`comm`, `ts`, `event_id`, `host_tid`,
+                // `host_pid`, `tid`, `pid`, `uid`, `arg_num`), then hex-string
+                // `lr`/`sp`/`pc`, `nr`, `point_name`, `point_str`,
+                // `point_value`, `stack_str`. `serde_json` keeps insertion
+                // order only with the `preserve_order` feature (Cargo.toml).
+                let mut m = serde_json::Map::new();
                 m.insert("event".to_string(), serde_json::json!("sys_enter"));
+                m.extend(context_json(&e.context));
                 m.insert("lr".to_string(), serde_json::json!(format!("0x{:x}", e.lr)));
                 m.insert("sp".to_string(), serde_json::json!(format!("0x{:x}", e.sp)));
                 m.insert("pc".to_string(), serde_json::json!(format!("0x{:x}", e.pc)));
@@ -240,14 +323,14 @@ pub fn render_syscall_event_with_options(
                     "point_name".to_string(),
                     serde_json::json!(point.name.clone()),
                 );
-                m.insert("point_str".to_string(), serde_json::json!(args_str));
-                let point_value: serde_json::Map<String, serde_json::Value> = kv
-                    .into_iter()
-                    .map(|(k, v)| (k, serde_json::Value::String(v)))
-                    .collect();
+                // Go's `point_str` is empty in JSON mode (it calls
+                // `ParsePointJson` instead of `ParseEnterPoint`,
+                // `event_raw_syscalls.go:47-48,54,60`).
+                m.insert("point_str".to_string(), serde_json::json!(""));
+                let point_value: Vec<serde_json::Value> = kv.iter().map(point_arg_json).collect();
                 m.insert(
                     "point_value".to_string(),
-                    serde_json::Value::Object(point_value),
+                    serde_json::Value::Array(point_value),
                 );
                 m.insert("stack_str".to_string(), serde_json::json!(regs_info));
                 return Ok(serde_json::Value::Object(m).to_string());
@@ -285,21 +368,19 @@ pub fn render_syscall_event_with_options(
             )?;
             let args_str = join_point_args(&kv);
             if opts.fmt_json {
-                let mut m = context_json(&e.context);
+                let mut m = serde_json::Map::new();
                 m.insert("event".to_string(), serde_json::json!("sys_exit"));
+                m.extend(context_json(&e.context));
                 m.insert("nr".to_string(), serde_json::json!(e.sysno));
                 m.insert(
                     "point_name".to_string(),
                     serde_json::json!(point.name.clone()),
                 );
-                m.insert("point_str".to_string(), serde_json::json!(args_str));
-                let point_value: serde_json::Map<String, serde_json::Value> = kv
-                    .into_iter()
-                    .map(|(k, v)| (k, serde_json::Value::String(v)))
-                    .collect();
+                m.insert("point_str".to_string(), serde_json::json!(""));
+                let point_value: Vec<serde_json::Value> = kv.iter().map(point_arg_json).collect();
                 m.insert(
                     "point_value".to_string(),
-                    serde_json::Value::Object(point_value),
+                    serde_json::Value::Array(point_value),
                 );
                 m.insert("stack_str".to_string(), serde_json::json!(""));
                 return Ok(serde_json::Value::Object(m).to_string());
@@ -365,11 +446,20 @@ pub fn render_uprobe_event_with_options(
     let args_str = join_point_args(&kv);
     let regs_info = regs_info_suffix(&e.context, e.lr, e.sp, e.pc, &opts.reg_name);
     if opts.fmt_json {
-        let mut m = context_json(&e.context);
+        // Go's `UprobeEvent.MarshalJSON` field order
+        // (`event_uprobe.go:99-122`): `event`, hex-string `lr`/`sp`/`pc`,
+        // then the `ContextFields` (`comm`, `ts`, `event_id`, `host_tid`,
+        // `host_pid`, `tid`, `pid`, `uid`, `arg_num`), then `probe_index`,
+        // `arg_name`, `arg_str`, `stack_str`. (The `ContextFields.comm` is
+        // shadowed by the outer `comm`; the `UprobeFields` lr/sp/pc are
+        // shadowed by the outer ones — so only `probe_index`, `arg_name`,
+        // `arg_str` survive from that struct.)
+        let mut m = serde_json::Map::new();
         m.insert("event".to_string(), serde_json::json!("uprobe"));
         m.insert("lr".to_string(), serde_json::json!(format!("0x{:x}", e.lr)));
         m.insert("sp".to_string(), serde_json::json!(format!("0x{:x}", e.sp)));
         m.insert("pc".to_string(), serde_json::json!(format!("0x{:x}", e.pc)));
+        m.extend(context_json(&e.context));
         m.insert("probe_index".to_string(), serde_json::json!(e.point_key));
         m.insert(
             "arg_name".to_string(),
@@ -763,8 +853,9 @@ mod tests {
             line.contains(&format!("LR:0x{addr:x}(")) && line.contains(" + 0x"),
             "{line}"
         );
-        // PC (0x6000) is in no segment: Go's `UNNKOWN + 0x<addr>` fallback.
-        assert!(line.contains("PC:0x6000(UNNKOWN + 0x6000)"), "{line}");
+        // PC (0x6000) is in no segment of a live pid (maps readable, no
+        // match): FIX5 item 3, Go's `NOTFOUND + 0x<addr>`, not `UNNKOWN`.
+        assert!(line.contains("PC:0x6000(NOTFOUND + 0x6000)"), "{line}");
     }
 
     /// FIX4 item 2: `--reg lr` appends the resolved register line; `--reg
@@ -828,12 +919,34 @@ mod tests {
         };
         let line = render_uprobe_event_with_options(&mut e, &point, &opts).unwrap();
         assert!(!line.contains("RegsInfo"), "{line}");
+
+        // FIX5 item 3 (P3 #7): a live pid's maps are readable, but `sp`
+        // (0xb) and `pc` (0xc) are in no segment — Go's `ParseReg` returns
+        // `("UNKNOWN", nil)` there, so `GetStackTrace` appends
+        // `name(0xval UNKNOWN)` instead of skipping.
+        let ctx = header(458, std::process::id(), 30, "app");
+        let raw = record(&ctx, &args);
+        let rec = decode_perf_record(&raw).unwrap();
+        let PerfRecord::UprobeEnter(mut e) = rec else {
+            panic!("expected UprobeEnter");
+        };
+        let opts = RenderOptions {
+            reg_name: "lr,sp,pc".to_string(),
+            ..Default::default()
+        };
+        let line = render_uprobe_event_with_options(&mut e, &point, &opts).unwrap();
+        assert!(line.contains(", RegsInfo:\nlr(0x"), "{line}");
+        assert!(line.contains("sp(0xb UNKNOWN)"), "{line}");
+        assert!(line.contains("pc(0xc UNKNOWN)"), "{line}");
     }
 
-    /// FIX4 item 2: `--json` renders the syscall enter/exit shapes (Go
+    /// FIX5 item 2: `--json` renders the syscall enter/exit shapes (Go
     /// `SyscallEvent.MarshalJSON`): `event`, the `ContextFields`, hex-string
     /// `lr`/`sp`/`pc` on enter only, `nr`, `point_name`, `point_str`,
-    /// `point_value`, `stack_str`.
+    /// `point_value`, `stack_str`. `point_str` is `""` in JSON mode and
+    /// `point_value` is an ARRAY of rich objects in Go's `ParsePointJson`
+    /// field order; the serialized string is asserted verbatim so the key
+    /// order is order-sensitive, not order-blind.
     #[test]
     fn json_syscall_enter_and_exit_shapes() {
         let table = demo_table();
@@ -853,6 +966,16 @@ mod tests {
             ..Default::default()
         };
         let line = render_syscall_event_with_options(&table, &mut rec, &opts).unwrap();
+        // Golden string: Go's `MarshalJSON` key order
+        // (`event_raw_syscalls.go:99-122`), `point_str` empty, `point_value`
+        // an array. `fd` is param 0 (reg_index 0, save_index 4, 0x2a);
+        // `path` is param 1 (reg_index 1, save_index 5, 0xdead0000). The
+        // `str` type's Go name is `string` (`argtype_base.go:747`,
+        // `Register(&ARG_STRING{}, "string", ...)` with `str` only an alias).
+        assert_eq!(
+            line,
+            r#"{"event":"sys_enter","comm":"app","ts":4096,"event_id":456,"host_tid":30,"host_pid":40,"tid":30,"pid":40,"uid":5,"arg_num":0,"lr":"0x4000","sp":"0x5000","pc":"0x6000","nr":999,"point_name":"demo","point_str":"","point_value":[{"arg_name":"fd","reg_index":0,"save_index":4,"reg_value":"0x2a","arg_type":"int","arg_value":"42"},{"arg_name":"path","reg_index":1,"save_index":5,"reg_value":"0xdead0000","arg_type":"string","arg_value":"0xdead0000(./x)"}],"stack_str":""}"#
+        );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["event"], "sys_enter");
         assert_eq!(v["comm"], "app");
@@ -865,8 +988,12 @@ mod tests {
         assert_eq!(v["pc"], "0x6000");
         assert_eq!(v["nr"], 999);
         assert_eq!(v["point_name"], "demo");
-        assert_eq!(v["point_str"], "(fd=42, path=0xdead0000(./x))");
-        assert_eq!(v["point_value"]["fd"], "42");
+        assert_eq!(v["point_str"], "");
+        assert!(v["point_value"].is_array(), "{v}");
+        assert_eq!(v["point_value"][0]["arg_name"], "fd");
+        assert_eq!(v["point_value"][0]["arg_value"], "42");
+        assert_eq!(v["point_value"][1]["arg_name"], "path");
+        assert_eq!(v["point_value"][1]["arg_value"], "0xdead0000(./x)");
         assert_eq!(v["stack_str"], "");
 
         // Exit: no lr/sp/pc keys, `ret` in the args.
@@ -884,12 +1011,19 @@ mod tests {
         assert!(v.get("lr").is_none(), "{v}");
         assert!(v.get("sp").is_none(), "{v}");
         assert!(v.get("pc").is_none(), "{v}");
-        assert_eq!(v["point_value"]["ret"], "7");
+        assert_eq!(v["point_str"], "");
+        assert!(v["point_value"].is_array(), "{v}");
+        assert_eq!(v["point_value"][2]["arg_name"], "ret");
+        assert_eq!(v["point_value"][2]["reg_index"], 34);
+        assert_eq!(v["point_value"][2]["save_index"], 3);
+        assert_eq!(v["point_value"][2]["reg_value"], "0x7");
+        assert_eq!(v["point_value"][2]["arg_value"], "7");
     }
 
     /// FIX4 item 2: `--json` renders the uprobe shape (Go
     /// `UprobeEvent.MarshalJSON`): `event`, hex-string `lr`/`sp`/`pc`,
-    /// `probe_index`, `arg_name`, `arg_str`, `stack_str`.
+    /// `probe_index`, `arg_name`, `arg_str`, `stack_str`. The serialized
+    /// string is asserted verbatim so the key order is order-sensitive.
     #[test]
     fn json_uprobe_shape() {
         init_argtypes();
@@ -917,6 +1051,14 @@ mod tests {
             ..Default::default()
         };
         let line = render_uprobe_event_with_options(&mut e, &point, &opts).unwrap();
+        // Golden string: Go's `UprobeEvent.MarshalJSON` key order
+        // (`event_uprobe.go:99-122`) — `event`, `lr`/`sp`/`pc`, then the
+        // `ContextFields`, then `probe_index`, `arg_name`, `arg_str`,
+        // `stack_str`.
+        assert_eq!(
+            line,
+            r#"{"event":"uprobe","lr":"0xa","sp":"0xb","pc":"0xc","comm":"app","ts":4096,"event_id":458,"host_tid":30,"host_pid":40,"tid":30,"pid":40,"uid":5,"arg_num":0,"probe_index":3,"arg_name":"myhook","arg_str":"(arg_0=42)","stack_str":""}"#
+        );
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["event"], "uprobe");
         assert_eq!(v["comm"], "app");

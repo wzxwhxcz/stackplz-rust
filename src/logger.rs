@@ -39,11 +39,13 @@ impl Logger {
         }
     }
 
-    /// Open `<exec_dir>/<path>` for writing (create/truncate), mirroring the
-    /// Go `os.Create(log_path)` quirk where the path is **exec-dir relative**.
-    /// If `quiet`, terminal output is suppressed.
-    pub fn set_out_file(&self, exec_dir: &str, path: &str, quiet: bool) -> Result<()> {
-        let mut p = PathBuf::from(exec_dir);
+    /// Open `<base_dir>/<path>` for writing (create/truncate). Go opens the
+    /// log at `os.Getwd() + "/" + LogFile` (`cli/cmd/root.go:91`), so the
+    /// caller passes the working directory — the path is **CWD-relative**,
+    /// not exec-dir relative (FIX5 item 1). If `quiet`, terminal output is
+    /// suppressed.
+    pub fn set_out_file(&self, base_dir: &str, path: &str, quiet: bool) -> Result<()> {
+        let mut p = PathBuf::from(base_dir);
         p.push(path);
         // Reproduce the (buggy) Go logic: if the file doesn't exist, os.Remove
         // is a no-op; either way we then truncate via create.

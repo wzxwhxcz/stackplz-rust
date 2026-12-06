@@ -4,8 +4,6 @@
 //! value, and returns `"<path> + 0x<offset>"` where
 //! `offset = seg_file_offset + (value - seg_start)`.
 
-use anyhow::{anyhow, Result};
-
 /// One parsed maps line.
 #[derive(Debug, Clone)]
 struct MapSegment {
@@ -23,27 +21,64 @@ fn segment_display_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Parse `/proc/{pid}/maps` and resolve `value` to `"<name> + 0x<offset>"`
-/// where `name` is the segment's basename (mirroring Go, not the full path).
+/// Why an address could not be resolved in `/proc/{pid}/maps`.
+///
+/// FIX5 item 3: Go distinguishes the two cases (`event_mmap2.go:378-407`
+/// `GetOffset` and `util/helper.go:229-259` `ParseReg`) and the outputs
+/// differ, so a single generic error collapses them:
+///
+/// - [`ParseRegError::NoMaps`] — the pid has no readable maps at all
+///   (`ReadMapsByPid` fails: dead pid, unreadable `/proc` entry). Go's
+///   `GetOffset` returns `UNNKOWN + 0x<addr>` (spelling as in Go) and
+///   `ParseReg` returns an error.
+/// - [`ParseRegError::NotFound`] — the pid has maps, but no segment contains
+///   the address. Go's `GetOffset` returns `NOTFOUND + 0x<addr>`; `ParseReg`
+///   returns `("UNKNOWN", nil)` — the `:=` inside its `Fscanf` loop shadows
+///   the outer `err`, so a no-match leaves the outer `err` nil and the
+///   caller (`GetStackTrace`) appends `name(0xval UNKNOWN)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseRegError {
+    NoMaps,
+    NotFound,
+}
+
+/// Parse `/proc/{pid}/maps` and resolve `value` to the Go `GetOffset` shape:
+/// every segment containing the value, as `"<basename> + 0x<offset>"` where
+/// `offset = seg_file_offset + (value - seg_start)` and the basename is the
+/// maps-line basename (Go `helper.go:249-252`), deduplicated and joined with
+/// `","` (Go `event_mmap2.go:396-407` collects all matches; in practice
+/// segments are disjoint so there is at most one).
 ///
 /// Equivalent to Go's `fmt.Fscanf(reader, "%x-%x %s %x %s %d %s", ...)`.
-pub fn parse_reg(pid: u32, value: u64) -> Result<String> {
-    let content = super::read_maps_by_pid(pid)?;
+pub fn parse_reg(pid: u32, value: u64) -> std::result::Result<String, ParseRegError> {
+    let content = super::read_maps_by_pid(pid).map_err(|_| ParseRegError::NoMaps)?;
+    resolve_in_maps(&content, value)
+}
+
+/// Resolve `value` against already-read maps content. Split out of
+/// [`parse_reg`] so the multi-segment join is unit-testable with synthetic
+/// content (real `/proc` maps never overlap, so a live-pid test cannot
+/// produce two matches).
+fn resolve_in_maps(content: &str, value: u64) -> std::result::Result<String, ParseRegError> {
+    let mut off_list: Vec<String> = Vec::new();
     for line in content.lines() {
         if let Some(seg) = parse_maps_line(line) {
             if value >= seg.start && value < seg.end {
                 let off = seg.offset + (value - seg.start);
                 // Go `helper.go:249-252` returns the maps-line basename, not
                 // the full path.
-                return Ok(format!("{} + 0x{:x}", segment_display_name(&seg.path), off));
+                let info = format!("{} + 0x{:x}", segment_display_name(&seg.path), off);
+                if !off_list.contains(&info) {
+                    off_list.push(info);
+                }
             }
         }
     }
-    Err(anyhow!(
-        "can not find segment for value 0x{:x} in /proc/{}/maps",
-        value,
-        pid
-    ))
+    if off_list.is_empty() {
+        Err(ParseRegError::NotFound)
+    } else {
+        Ok(off_list.join(","))
+    }
 }
 
 /// Parse a single `/proc/pid/maps` line.
@@ -150,5 +185,53 @@ mod tests {
         let value = 0x1234u64;
         let off = seg.offset + (value - seg.start);
         assert_eq!(off, 0x1234);
+    }
+
+    /// FIX5 item 3: no segment contains the value, but the maps are readable
+    /// — `NotFound`, not `NoMaps` (Go's `GetOffset` returns `NOTFOUND`).
+    #[test]
+    fn resolve_in_maps_no_match_is_not_found() {
+        let content = "7f00000000-7f00001000 r-xp 00000000 fe:00 1234  /lib/liba.so\n";
+        assert_eq!(
+            resolve_in_maps(content, 0x6000),
+            Err(ParseRegError::NotFound)
+        );
+    }
+
+    /// FIX5 item 3 (P3 #6): Go's `GetOffset` collects every matching segment
+    /// (deduplicated) and joins them with `","`. Synthetic overlapping
+    /// content, since real `/proc` maps never overlap.
+    #[test]
+    fn resolve_in_maps_joins_multiple_segments() {
+        let content = concat!(
+            "7f0000000000-7f0000001000 r-xp 00000000 fe:00 1234  /lib/liba.so\n",
+            "7f0000000800-7f0000001800 r-xp 00001000 fe:00 1235  /lib/libb.so\n",
+            // Same library + offset again: deduplicated by Go.
+            "7f0000000000-7f0000001000 r-xp 00000000 fe:00 1234  /lib/liba.so\n",
+        );
+        // 0x7f0000000900 is in both segments (their overlap is
+        // [0x7f0000000800, 0x7f0000001000)): liba offset 0x900, libb
+        // offset 0x1000 + (0x900 - 0x800) = 0x1100.
+        assert_eq!(
+            resolve_in_maps(content, 0x7f00_0000_0900),
+            Ok("liba.so + 0x900,libb.so + 0x1100".to_string())
+        );
+    }
+
+    /// FIX5 item 3: a dead pid has no readable maps — `NoMaps` (Go's
+    /// `GetOffset` returns `UNNKOWN`).
+    #[test]
+    fn parse_reg_dead_pid_is_no_maps() {
+        assert_eq!(parse_reg(u32::MAX, 0x6000), Err(ParseRegError::NoMaps));
+    }
+
+    /// FIX5 item 3: a live pid's maps are readable, but the address is in no
+    /// segment — `NotFound` (Go's `GetOffset` returns `NOTFOUND`).
+    #[test]
+    fn parse_reg_live_pid_unmapped_is_not_found() {
+        assert_eq!(
+            parse_reg(std::process::id(), 0x6000),
+            Err(ParseRegError::NotFound)
+        );
     }
 }

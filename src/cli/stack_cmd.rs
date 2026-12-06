@@ -367,7 +367,9 @@ fn build_probes(
     build_probes_with_logger(global, target, w_points, &logger)
 }
 
-fn build_probes_with_logger(
+/// Build the stack probes (FIX5 item 4: `pub(crate)` so `run_func` can build
+/// them for `--dumpret` before any module starts).
+pub(crate) fn build_probes_with_logger(
     global: &GlobalConfig,
     target: &TargetConfig,
     w_points: Option<(ResolvedLib, Vec<UprobeArgs>)>,
@@ -830,14 +832,6 @@ pub fn run(
     let stack_conf = build_stack_config(global, target)?;
     let probes = build_probes_with_logger(global, target, w_points, &logger)?;
 
-    // FIX4 item 2: `--dumpret` (Go `root.go:340-344`): dump the `ret`
-    // offsets for every hook point's symbol, then stop without starting any
-    // module (Go `os.Exit(0)` at the end of `DumpSymbolRet`).
-    if global.dump_ret {
-        dump_symbol_ret(probes.iter().flat_map(|(_, pts)| pts.iter()), &logger);
-        return Ok(());
-    }
-
     // Round 10 / M3 + round 12 / R11-7: every probe gets its own module thread
     // (`module.run()` blocks in its poll loop), so a multi-probe `-c` config no
     // longer runs only the first probe. Round 14 / R13-2: the dropped-lines
@@ -956,7 +950,7 @@ fn parse_readelf_sym_line(line: &str) -> Option<(u64, u64, String)> {
 /// A point with no symbol is skipped; a failed readelf logs a warning and
 /// continues with the next point. The caller returns early without starting
 /// any module (Go `os.Exit(0)` at the end of `DumpSymbolRet`).
-fn dump_symbol_ret<'a>(
+pub(crate) fn dump_symbol_ret<'a>(
     points: impl Iterator<Item = &'a UprobeArgs>,
     logger: &crate::logger::Logger,
 ) {

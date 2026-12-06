@@ -104,18 +104,26 @@ pub fn start() -> i32 {
     let mut global = GlobalConfig::from(&cli);
     let mut target = TargetConfig::default();
 
-    if let Err(e) = root::persistent_pre_run(&mut global, &mut target, &logger) {
-        logger.println(&format!("Error: {e}"));
-        return EXIT_USAGE;
-    }
-
-    // Open the `-o/--out` file once `exec_path` is known (populated by
-    // `persistent_pre_run`); the module runner reuses this logger.
+    // FIX5 item 1: open the `-o/--out` file BEFORE `persistent_pre_run` (Go
+    // `persistentPreRunEFunc`, `cli/cmd/root.go:84-108`, opens the log first,
+    // so the earliest warnings — `can not find package ...`,
+    // `warn, no running process ...` — reach the file instead of only the
+    // terminal). Go bases the path on the working directory (`os.Getwd()`),
+    // not the executable directory — match that; the exec-dir base was a
+    // divergence (RSI-FIX4 P3 #4), now decided and documented.
     if !global.log_file.is_empty() {
-        if let Err(e) = logger.set_out_file(&global.exec_path, &global.log_file, global.quiet) {
+        let base = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string());
+        if let Err(e) = logger.set_out_file(&base, &global.log_file, global.quiet) {
             logger.println(&format!("failed to open log file: {e:#}"));
             return EXIT_RUNTIME;
         }
+    }
+
+    if let Err(e) = root::persistent_pre_run(&mut global, &mut target, &logger) {
+        logger.println(&format!("Error: {e}"));
+        return EXIT_USAGE;
     }
 
     match run_func(&global, &target, &logger) {
@@ -160,6 +168,19 @@ fn run_func(
         .as_ref()
         .is_some_and(|(_, points)| !points.is_empty())
         || stack_cmd::has_uprobe_config(global).map_err(|e| RunError::Usage(e.to_string()))?;
+
+    // FIX5 item 4: `--dumpret` (Go `root.go:340-344`): dump the `ret`
+    // offsets for every hook point's symbol, then exit 0 directly — do not
+    // start any module (Go `os.Exit(0)` at the end of `DumpSymbolRet`,
+    // `root.go:380`). This used to live inside the stack module thread
+    // (`stack_cmd::run`), where the module-completion machinery read the
+    // clean return as "stopped without a signal" and exited 1.
+    if global.dump_ret && has_uprobe_points {
+        let probes = stack_cmd::build_probes_with_logger(global, target, dispatch.w_points, logger)
+            .map_err(|e| RunError::Usage(e.to_string()))?;
+        stack_cmd::dump_symbol_ret(probes.iter().flat_map(|(_, pts)| pts.iter()), logger);
+        return Ok(());
+    }
 
     // Dev order: syscall before stack. Without a binding the old either-or
     // rule stands (a `-s` run does not fall back to stack hook points); when
@@ -1208,5 +1229,46 @@ mod tests {
             1,
             "loop-top interrupt path must report the one queued completion"
         );
+    }
+
+    /// FIX5 item 4: `--dumpret` is handled in `run_func` before any module
+    /// starts, so the run exits 0. Before the fix the dump lived inside the
+    /// stack module thread and the completion machinery read the clean
+    /// return as "stopped without a signal" (exit 1). Asserting `Ok` proves
+    /// the dump branch was taken: without it `run_func` would fall through
+    /// to `run_modules`, which fails on a host (no eBPF attach).
+    #[test]
+    fn dumpret_exits_ok_without_starting_modules() {
+        crate::argtype::init_argtypes();
+        let dir = std::env::temp_dir().join(format!("stackplz-dumpret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A real ELF: `build_probes_with_logger` parses the library, so an
+        // empty placeholder fails with "Could not read file magic".
+        std::fs::copy(
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            dir.join("libnative-lib.so"),
+        )
+        .unwrap();
+        let cfg = dir.join("cfg.json");
+        std::fs::write(
+            &cfg,
+            r#"{"type": "uprobe", "library": "libnative-lib.so", "points": [
+                {"name": "malloc", "params": []}
+            ]}"#,
+        )
+        .unwrap();
+        let global = GlobalConfig {
+            config_files: vec![cfg.to_string_lossy().to_string()],
+            dump_ret: true,
+            ..Default::default()
+        };
+        let target = TargetConfig {
+            library_dirs: vec![dir.to_string_lossy().to_string()],
+            ..Default::default()
+        };
+        let logger = std::sync::Arc::new(crate::logger::Logger::new(""));
+        let result = run_func(&global, &target, &logger);
+        assert!(result.is_ok(), "dumpret run must exit Ok, got {result:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

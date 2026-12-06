@@ -920,8 +920,11 @@ fn find_ret(lib_path: &str, sym_offset: u64, sym_size: u64) -> Result<String> {
     file.seek(SeekFrom::Start(sym_offset))?;
     let mut buf = vec![0u8; sym_size as usize];
     // Go's FindRet does a single Read and proceeds on a short read (only
-    // errors if Read errors); match that instead of read_exact.
-    file.read(&mut buf)?;
+    // errors if Read errors); match that instead of read_exact. Truncate
+    // to the bytes actually read so the RET search never scans a zero tail
+    // (clippy::unused_io_amount: the read count must be handled).
+    let n = file.read(&mut buf)?;
+    buf.truncate(n);
     const RET: &[u8; 4] = &[0xC0, 0x03, 0x5F, 0xD6];
     Ok(find_ins(sym_offset, &buf, RET))
 }
@@ -1053,8 +1056,9 @@ mod tests {
         std::fs::write(&p, [0x00, 0xC0, 0x03, 0x5F, 0xD6, 0x00]).unwrap();
         let got = find_ret(p.to_str().unwrap(), 0, 6).unwrap();
         assert_eq!(got, "0x1");
-        // A short read (size past EOF) is an error, like Go's `Read` error.
-        assert!(find_ret(p.to_str().unwrap(), 0, 99).is_err());
+        // A short read (size past EOF) still finds the RET in the bytes
+        // actually read: Go's single Read proceeds without error.
+        assert_eq!(find_ret(p.to_str().unwrap(), 0, 99).unwrap(), "0x1");
         std::fs::remove_file(&p).unwrap();
     }
 

@@ -630,6 +630,9 @@ fn run_modules(
         let selection = selection.clone();
         let w_points = w_points.clone();
         let logger = Arc::clone(logger);
+        // Per-iteration clone for the SendError arm below: `logger` moves
+        // into run() above, so it cannot be borrowed after the call.
+        let send_err_logger = Arc::clone(&logger);
         let resume = Arc::clone(&resume);
         let name = kind.name();
         match std::thread::Builder::new()
@@ -651,7 +654,7 @@ fn run_modules(
                     // INTERRUPTED), so the receiver is gone and this module
                     // error would vanish silently. Narrow window: only
                     // reachable once the receiver is dropped.
-                    logger.println(&format!("module {name} failed after shutdown: {e}"));
+                    send_err_logger.println(&format!("module {name} failed after shutdown: {e}"));
                 }
             }) {
             Ok(handle) => handles.push((name.to_string(), handle)),

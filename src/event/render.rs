@@ -25,7 +25,7 @@
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::argtype::parse_point_arg;
+use crate::argtype::parse_point_arg_json;
 use crate::argtype::render::b2s_trim;
 use crate::argtype::try_get_arg_type;
 use crate::config::point_arg::EBPF_UPROBE_ENTER;
@@ -166,6 +166,9 @@ pub struct RenderedPointArg {
     pub reg_value: u64,
     pub arg_type: String,
     pub value: String,
+    /// The Go-shaped `arg_value` JSON value: buffer argtypes emit an object,
+    /// everything else a string (see [`parse_point_arg_json`]).
+    pub value_json: serde_json::Value,
 }
 
 /// `(name, rendered value)` pairs — the shared parse behind
@@ -186,8 +189,8 @@ fn render_point_args_kv(
             reg.try_into()
                 .map_err(|_| anyhow!("Arg_reg payload is not 8 bytes"))?,
         );
-        let value = parse_point_arg(pa, ptr, cur, render_point, dump_hex)?;
-        // `parse_point_arg` already resolved the type (it errors on an
+        let (value, value_json) = parse_point_arg_json(pa, ptr, cur, render_point, dump_hex)?;
+        // `parse_point_arg_json` already resolved the type (it errors on an
         // unknown `type_index`), so this lookup cannot fail here; fall back
         // to the empty name rather than panicking if it ever does.
         let arg_type = try_get_arg_type(pa.type_index)
@@ -200,6 +203,7 @@ fn render_point_args_kv(
             reg_value: ptr,
             arg_type,
             value,
+            value_json,
         });
     }
     Ok(out)
@@ -224,10 +228,7 @@ fn point_arg_json(a: &RenderedPointArg) -> serde_json::Value {
         "arg_type".to_string(),
         serde_json::Value::String(a.arg_type.clone()),
     );
-    m.insert(
-        "arg_value".to_string(),
-        serde_json::Value::String(a.value.clone()),
-    );
+    m.insert("arg_value".to_string(), a.value_json.clone());
     serde_json::Value::Object(m)
 }
 
@@ -1018,6 +1019,60 @@ mod tests {
         assert_eq!(v["point_value"][2]["save_index"], 3);
         assert_eq!(v["point_value"][2]["reg_value"], "0x7");
         assert_eq!(v["point_value"][2]["arg_value"], "7");
+    }
+
+    /// FIX6 MUST: buffer/struct/array `arg_value` is a structured JSON
+    /// object (Go `ARG_BUFFER.ParseArg(..., true)`), not a string. The
+    /// object keys mirror Go's `Arg_buffer.MarshalJSON` order
+    /// (`config_struct.go:118-148`): `save_index`, `save_len`, `buffer`.
+    #[test]
+    fn json_syscall_buffer_arg_value_is_object() {
+        init_argtypes();
+        let table = SyscallPointTable::from_json_str(
+            r#"{
+            "type": "syscall",
+            "points": [{
+                "nr": 998,
+                "name": "bufd",
+                "params": [
+                    {"name": "fd", "type": "int"},
+                    {"name": "b", "type": "buffer_x2"},
+                    {"name": "ret", "type": "int"}
+                ]
+            }]
+        }"#,
+        )
+        .expect("test table must parse");
+        let ctx = header(456, 40, 30, "app");
+        let mut args = Vec::new();
+        args.extend_from_slice(&raw_u32(0, 998)); // sysno
+        args.extend_from_slice(&reg(1, 0x4000)); // lr
+        args.extend_from_slice(&reg(2, 0x5000)); // sp
+        args.extend_from_slice(&reg(3, 0x6000)); // pc
+        args.extend_from_slice(&reg(4, 42)); // fd
+        args.extend_from_slice(&reg(5, 0x20)); // buffer pointer
+        args.extend_from_slice(&prefixed(5, b"hi\x00x")); // buffer payload
+        args.extend_from_slice(&reg(6, 7)); // ret (int, no payload)
+        let raw = record(&ctx, &args);
+        let mut rec = decode_perf_record(&raw).unwrap();
+        let opts = RenderOptions {
+            fmt_json: true,
+            ..Default::default()
+        };
+        let line = render_syscall_event_with_options(&table, &mut rec, &opts).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["event"], "sys_enter");
+        // Scalar stays a string.
+        assert_eq!(v["point_value"][0]["arg_name"], "fd");
+        assert_eq!(v["point_value"][0]["arg_value"], "42");
+        // Buffer arg_value is `{"ptr","ptr_value"}` object.
+        let av = &v["point_value"][1]["arg_value"];
+        assert!(av.is_object(), "{v}");
+        assert_eq!(av["ptr"], "0x20");
+        assert!(av["ptr_value"].is_object(), "{v}");
+        assert_eq!(av["ptr_value"]["save_index"], 5);
+        assert_eq!(av["ptr_value"]["save_len"], 4);
+        assert_eq!(av["ptr_value"]["buffer"], "hi\\x00x");
     }
 
     /// FIX4 item 2: `--json` renders the uprobe shape (Go

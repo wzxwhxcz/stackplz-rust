@@ -90,27 +90,17 @@ pub fn start() -> i32 {
     // apply everywhere Go's configured logger applies (`root.go:40,417`).
     let logger = Arc::new(crate::logger::Logger::new(""));
 
-    // Kernel BPF capability check (dev `root.go:109-113`) is skippable with
-    // `--nocheck`. It used to run unconditionally in `main.rs` and the flag did
-    // nothing (report W15).
-    if !cli.nocheck {
-        #[cfg(target_os = "linux")]
-        if let Err(e) = crate::ebpf::is_enable_bpf() {
-            logger.println(&format!("CheckKernelConfig failed, error:{e}"));
-            return EXIT_USAGE;
-        }
-    }
-
     let mut global = GlobalConfig::from(&cli);
     let mut target = TargetConfig::default();
 
-    // FIX5 item 1: open the `-o/--out` file BEFORE `persistent_pre_run` (Go
+    // FIX5 item 1: open the `-o/--out` file BEFORE the BPF check (Go
     // `persistentPreRunEFunc`, `cli/cmd/root.go:84-108`, opens the log first,
-    // so the earliest warnings — `can not find package ...`,
-    // `warn, no running process ...` — reach the file instead of only the
-    // terminal). Go bases the path on the working directory (`os.Getwd()`),
-    // not the executable directory — match that; the exec-dir base was a
-    // divergence (RSI-FIX4 P3 #4), now decided and documented.
+    // so the earliest warnings — `CheckKernelConfig failed ...` and later
+    // `can not find package ...` / `warn, no running process ...` — reach the
+    // file instead of only the terminal). Go bases the path on the working
+    // directory (`os.Getwd()`), not the executable directory — match that; the
+    // exec-dir base was a divergence (RSI-FIX4 P3 #4), now decided and
+    // documented.
     if !global.log_file.is_empty() {
         let base = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -118,6 +108,17 @@ pub fn start() -> i32 {
         if let Err(e) = logger.set_out_file(&base, &global.log_file, global.quiet) {
             logger.println(&format!("failed to open log file: {e:#}"));
             return EXIT_RUNTIME;
+        }
+    }
+
+    // Kernel BPF capability check (dev `root.go:109-113`, after the logger is
+    // set) is skippable with `--nocheck`. It used to run unconditionally in
+    // `main.rs` and the flag did nothing (report W15).
+    if !cli.nocheck {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::ebpf::is_enable_bpf() {
+            logger.println(&format!("CheckKernelConfig failed, error:{e}"));
+            return EXIT_USAGE;
         }
     }
 
@@ -650,7 +651,7 @@ fn run_modules(
                     // INTERRUPTED), so the receiver is gone and this module
                     // error would vanish silently. Narrow window: only
                     // reachable once the receiver is dropped.
-                    eprintln!("module {name} failed after shutdown: {e}");
+                    logger.println(&format!("module {name} failed after shutdown: {e}"));
                 }
             }) {
             Ok(handle) => handles.push((name.to_string(), handle)),

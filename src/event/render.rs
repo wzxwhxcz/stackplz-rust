@@ -19,13 +19,13 @@
 //! `/proc/{pid}/maps`, `--json` renders the event as JSON. `--regs` has no
 //! render effect (no register buffer in the decoded events — see
 //! `RenderOptions`); `--showpc` has none either (Go only feeds the native
-//! unwinder); `--color` is carried but the argtype hex-dump coloring is not
-//! threaded yet. The 3-argument `render_*` fns are default-options wrappers
+//! unwinder); `--color` colors buffer hex dumps. The 3-argument `render_*`
+//! fns are default-options wrappers
 //! so existing callers and tests keep today's byte-identical output.
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::argtype::parse_point_arg_json;
+use crate::argtype::parse::parse_point_arg_json_with_color;
 use crate::argtype::render::b2s_trim;
 use crate::argtype::try_get_arg_type;
 use crate::config::point_arg::EBPF_UPROBE_ENTER;
@@ -155,10 +155,9 @@ fn join_point_args(kv: &[RenderedPointArg]) -> String {
 /// `arg_value` is the rendered string — that is what Go's `ParseJson`
 /// returns for scalar argtypes (`argtype_base.go`: `ParseJson` returns
 /// `this.Parse(...)`, a string; `ARG_PTR` even carries the comment
-/// "临时写法 保证使用 --json 的时候暂时不出错"). Only buffer/struct/array
-/// argtypes with a `ParseImpl` return a `{"ptr","ptr_value"}` object in Go;
-/// this crate renders those as the same string (see the `--json` note on
-/// [`render_syscall_event_with_options`]).
+/// "临时写法 保证使用 --json 的时候暂时不出错"). Buffers use Go's
+/// `{"ptr","ptr_value"}` object; FIX7 also maps selected struct/array
+/// callbacks to objects (see [`parse_point_arg_json_with_color`]).
 pub struct RenderedPointArg {
     pub name: String,
     pub reg_index: u32,
@@ -166,8 +165,7 @@ pub struct RenderedPointArg {
     pub reg_value: u64,
     pub arg_type: String,
     pub value: String,
-    /// The Go-shaped `arg_value` JSON value: buffer argtypes emit an object,
-    /// everything else a string (see [`parse_point_arg_json`]).
+    /// Structured buffer/selected callback value, or a rendered scalar string.
     pub value_json: serde_json::Value,
 }
 
@@ -178,6 +176,7 @@ fn render_point_args_kv(
     cur: &mut ArgsCursor<'_>,
     render_point: u32,
     dump_hex: bool,
+    color: bool,
 ) -> Result<Vec<RenderedPointArg>> {
     let mut out = Vec::with_capacity(args.len());
     for pa in args {
@@ -189,8 +188,9 @@ fn render_point_args_kv(
             reg.try_into()
                 .map_err(|_| anyhow!("Arg_reg payload is not 8 bytes"))?,
         );
-        let (value, value_json) = parse_point_arg_json(pa, ptr, cur, render_point, dump_hex)?;
-        // `parse_point_arg_json` already resolved the type (it errors on an
+        let (value, value_json) =
+            parse_point_arg_json_with_color(pa, ptr, cur, render_point, dump_hex, color)?;
+        // The parser already resolved the type (it errors on an
         // unknown `type_index`), so this lookup cannot fail here; fall back
         // to the empty name rather than panicking if it ever does.
         let arg_type = try_get_arg_type(pa.type_index)
@@ -243,7 +243,7 @@ pub fn render_point_args(
     render_point: u32,
     dump_hex: bool,
 ) -> Result<String> {
-    let kv = render_point_args_kv(args, cur, render_point, dump_hex)?;
+    let kv = render_point_args_kv(args, cur, render_point, dump_hex, false)?;
     Ok(join_point_args(&kv))
 }
 
@@ -279,14 +279,13 @@ pub fn render_syscall_event(
 ///   `arg_value`), in Go's `ParsePointJson` field order and Go's
 ///   `MarshalJSON` key order (`serde_json` `preserve_order`). For scalar
 ///   argtypes `arg_value` is the rendered string — that is what Go's
-///   `ParseJson` returns (`argtype_base.go`). Divergence: buffer/struct/
-///   array argtypes with a Go `ParseImpl` return a
-///   `{"ptr","ptr_value"}` object in Go; this crate renders those as the
-///   same string (the structured `ptr_value` object is not implemented).
+///   `ParseJson` returns (`argtype_base.go`). Buffers use Go's object shape;
+///   selected struct/array callbacks use FIX7's Rust object mapping.
 /// - `--getoff`: `LR:0x%x(<offset>)` / `PC:0x%x(<offset>)` on enter.
 /// - `--reg`: `, RegsInfo:\n...` after the line on enter only.
 /// - `--showtime`/`--showuid`: the uuid prefix.
-/// - `--regs`/`--showpc`/`--color`: no render effect (see `RenderOptions`).
+/// - `--color`: ANSI color on text buffer hex dumps; JSON objects stay plain.
+/// - `--regs`/`--showpc`: no render effect (see `RenderOptions`).
 pub fn render_syscall_event_with_options(
     table: &SyscallPointTable,
     rec: &mut PerfRecord<'_>,
@@ -302,6 +301,7 @@ pub fn render_syscall_event_with_options(
                 &mut e.args,
                 EBPF_SYS_ENTER,
                 opts.dump_hex,
+                opts.color,
             )?;
             let args_str = join_point_args(&kv);
             let regs_info = regs_info_suffix(&e.context, e.lr, e.sp, e.pc, &opts.reg_name);
@@ -366,6 +366,7 @@ pub fn render_syscall_event_with_options(
                 &mut e.args,
                 EBPF_SYS_EXIT,
                 opts.dump_hex,
+                opts.color,
             )?;
             let args_str = join_point_args(&kv);
             if opts.fmt_json {
@@ -430,8 +431,8 @@ pub fn render_uprobe_event(
 /// `event`, hex-string `lr`/`sp`/`pc`, the `ContextFields`,
 /// `probe_index`, `arg_name` (the hook point name), `arg_str` (the rendered
 /// `(name=value, ...)` string), `stack_str`. `--getoff`/`--reg`/
-/// `--showtime`/`--showuid` behave as on the syscall side;
-/// `--regs`/`--showpc`/`--color` have no render effect (see
+/// `--showtime`/`--showuid` behave as on the syscall side; `--color` colors
+/// text buffer hex dumps. `--regs`/`--showpc` have no render effect (see
 /// `RenderOptions`).
 pub fn render_uprobe_event_with_options(
     e: &mut UprobeEnterEvent<'_>,
@@ -443,6 +444,7 @@ pub fn render_uprobe_event_with_options(
         &mut e.args,
         EBPF_UPROBE_ENTER,
         opts.dump_hex,
+        opts.color,
     )?;
     let args_str = join_point_args(&kv);
     let regs_info = regs_info_suffix(&e.context, e.lr, e.sp, e.pc, &opts.reg_name);
@@ -1021,7 +1023,7 @@ mod tests {
         assert_eq!(v["point_value"][2]["arg_value"], "7");
     }
 
-    /// FIX6 MUST: buffer/struct/array `arg_value` is a structured JSON
+    /// FIX6 MUST: buffer `arg_value` is a structured JSON
     /// object (Go `ARG_BUFFER.ParseArg(..., true)`), not a string. The
     /// object keys mirror Go's `Arg_buffer.MarshalJSON` order
     /// (`config_struct.go:118-148`): `save_index`, `save_len`, `buffer`.
@@ -1073,6 +1075,158 @@ mod tests {
         assert_eq!(av["ptr_value"]["save_index"], 5);
         assert_eq!(av["ptr_value"]["save_len"], 4);
         assert_eq!(av["ptr_value"]["buffer"], "hi\\x00x");
+    }
+
+    #[test]
+    fn json_syscall_iovec_arg_value_golden() {
+        let mut table = demo_table();
+        let point = table.point_mut_by_nr(999).unwrap();
+        let mut pa = PointArg::new("iov", crate::argtype::consts::IOVEC, EBPF_SYS_ENTER);
+        pa.reg_index = 0;
+        point.enter_point_args = vec![pa];
+        let mut args = raw_u32(0, 999);
+        args.extend_from_slice(&reg(1, 0x4000));
+        args.extend_from_slice(&reg(2, 0x5000));
+        args.extend_from_slice(&reg(3, 0x6000));
+        args.extend_from_slice(&reg(4, 0x20));
+        args.extend_from_slice(&reg(5, 1));
+        let mut fix = Vec::from(0x1000u64.to_le_bytes());
+        fix.extend_from_slice(&4u64.to_le_bytes());
+        args.extend_from_slice(&prefixed(6, &fix));
+        args.extend_from_slice(&prefixed(7, b"hi\x00x"));
+        let raw = record(&header(456, 40, 30, "app"), &args);
+        let mut rec = decode_perf_record(&raw).unwrap();
+        let opts = RenderOptions {
+            fmt_json: true,
+            ..Default::default()
+        };
+        let line = render_syscall_event_with_options(&table, &mut rec, &opts).unwrap();
+        assert_eq!(
+            line,
+            r#"{"event":"sys_enter","comm":"app","ts":4096,"event_id":456,"host_tid":30,"host_pid":40,"tid":30,"pid":40,"uid":5,"arg_num":0,"lr":"0x4000","sp":"0x5000","pc":"0x6000","nr":999,"point_name":"demo","point_str":"","point_value":[{"arg_name":"iov","reg_index":0,"save_index":4,"reg_value":"0x20","arg_type":"iovec","arg_value":{"ptr":"0x20","ptr_value":{"iov_0":{"base":"0x1000","buflen":"0x4","buffer":"hi\\x00x"}}}}],"stack_str":""}"#
+        );
+    }
+
+    #[test]
+    fn json_syscall_array_element_map_golden() {
+        let mut table = demo_table();
+        let point = table.point_mut_by_nr(999).unwrap();
+        let mut pa = PointArg::new("arr", crate::argtype::consts::INT_ARRAY_2, EBPF_SYS_ENTER);
+        pa.reg_index = 0;
+        point.enter_point_args = vec![pa];
+        let mut args = raw_u32(0, 999);
+        args.extend_from_slice(&reg(1, 0x4000));
+        args.extend_from_slice(&reg(2, 0x5000));
+        args.extend_from_slice(&reg(3, 0x6000));
+        args.extend_from_slice(&reg(4, 0x30));
+        let mut payload = Vec::from(7i32.to_le_bytes());
+        payload.extend_from_slice(&(-1i32).to_le_bytes());
+        args.extend_from_slice(&prefixed(5, &payload));
+        let raw = record(&header(456, 40, 30, "app"), &args);
+        let mut rec = decode_perf_record(&raw).unwrap();
+        let opts = RenderOptions {
+            fmt_json: true,
+            ..Default::default()
+        };
+        let line = render_syscall_event_with_options(&table, &mut rec, &opts).unwrap();
+        assert_eq!(
+            line,
+            r#"{"event":"sys_enter","comm":"app","ts":4096,"event_id":456,"host_tid":30,"host_pid":40,"tid":30,"pid":40,"uid":5,"arg_num":0,"lr":"0x4000","sp":"0x5000","pc":"0x6000","nr":999,"point_name":"demo","point_str":"","point_value":[{"arg_name":"arr","reg_index":0,"save_index":4,"reg_value":"0x30","arg_type":"array_int_2","arg_value":{"ptr":"0x30","ptr_value":{"0":"7","1":"-1"}}}],"stack_str":""}"#
+        );
+    }
+
+    #[test]
+    fn json_syscall_buffer_without_parse_more_is_ptr_only_golden() {
+        let mut table = demo_table();
+        let point = table.point_mut_by_nr(999).unwrap();
+        let mut pa = PointArg::new("buf", crate::argtype::consts::BUFFER, EBPF_SYS_EXIT);
+        pa.reg_index = 0;
+        point.enter_point_args = vec![pa];
+        let mut args = raw_u32(0, 999);
+        args.extend_from_slice(&reg(1, 0x4000));
+        args.extend_from_slice(&reg(2, 0x5000));
+        args.extend_from_slice(&reg(3, 0x6000));
+        args.extend_from_slice(&reg(4, 0x20));
+        let raw = record(&header(456, 40, 30, "app"), &args);
+        let mut rec = decode_perf_record(&raw).unwrap();
+        let opts = RenderOptions {
+            fmt_json: true,
+            ..Default::default()
+        };
+        let line = render_syscall_event_with_options(&table, &mut rec, &opts).unwrap();
+        assert_eq!(
+            line,
+            r#"{"event":"sys_enter","comm":"app","ts":4096,"event_id":456,"host_tid":30,"host_pid":40,"tid":30,"pid":40,"uid":5,"arg_num":0,"lr":"0x4000","sp":"0x5000","pc":"0x6000","nr":999,"point_name":"demo","point_str":"","point_value":[{"arg_name":"buf","reg_index":0,"save_index":4,"reg_value":"0x20","arg_type":"buffer","arg_value":{"ptr":"0x20"}}],"stack_str":""}"#
+        );
+    }
+
+    #[test]
+    fn event_color_reaches_hex_buffers_without_coloring_plain_or_json_objects() {
+        let mut table = demo_table();
+        let point = table.point_mut_by_nr(999).unwrap();
+        let buffer = crate::argtype::consts::BUFFER;
+        let pointer = crate::argtype::r_pointer(buffer, false);
+        let mut pa = PointArg::new("buf", buffer, crate::config::point_arg::EBPF_SYS_ALL);
+        pa.reg_index = 0;
+        point.enter_point_args = vec![pa.clone()];
+        point.exit_point_args = vec![pa];
+        let mut uprobe = UprobeArgs::new();
+        uprobe.name = "myhook".to_string();
+        uprobe
+            .point_args
+            .push(PointArg::new_uprobe("buf", buffer, 0));
+        for (event, type_index) in [(456, buffer), (457, buffer), (458, pointer)] {
+            uprobe.point_args[0].type_index = type_index;
+            let mut args = raw_u32(0, if event == 458 { 3 } else { 999 });
+            if event != 457 {
+                args.extend_from_slice(&reg(1, 0x4000));
+                args.extend_from_slice(&reg(2, 0x5000));
+                args.extend_from_slice(&reg(3, 0x6000));
+            }
+            args.extend_from_slice(&reg(4, 0x20));
+            args.extend_from_slice(&prefixed(5, b"hi\x00x"));
+            let raw = record(&header(event, 40, 30, "app"), &args);
+            let render = |opts: RenderOptions| {
+                let mut rec = decode_perf_record(&raw).unwrap();
+                if let PerfRecord::UprobeEnter(ref mut e) = rec {
+                    render_uprobe_event_with_options(e, &uprobe, &opts).unwrap()
+                } else {
+                    render_syscall_event_with_options(&table, &mut rec, &opts).unwrap()
+                }
+            };
+            let color = render(RenderOptions {
+                dump_hex: true,
+                color: true,
+                ..Default::default()
+            });
+            assert!(color.contains("\x1b[32m0000  68 69 00 78"), "{color}");
+            assert!(color.contains("\n\x1b[0m)"), "{color}");
+            let plain_hex = render(RenderOptions {
+                dump_hex: true,
+                ..Default::default()
+            });
+            assert!(!plain_hex.contains('\x1b'));
+            let plain = render(RenderOptions {
+                color: true,
+                ..Default::default()
+            });
+            assert!(plain.contains("0x20(hi\\x00x)"));
+            assert!(!plain.contains('\x1b'));
+            if event != 458 {
+                let json = render(RenderOptions {
+                    dump_hex: true,
+                    color: true,
+                    fmt_json: true,
+                    ..Default::default()
+                });
+                let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    value["point_value"][0]["arg_value"].to_string(),
+                    r#"{"ptr":"0x20","ptr_value":{"save_index":5,"save_len":4,"buffer":"hi\\x00x"}}"#
+                );
+                assert!(!json.contains("\\u001b"));
+            }
+        }
     }
 
     /// FIX4 item 2: `--json` renders the uprobe shape (Go

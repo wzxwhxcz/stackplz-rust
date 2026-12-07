@@ -63,18 +63,29 @@ pub fn parse_point_arg(
         .with_context(|| format!("argument {:?} (type {:?})", point_arg.name, at.name))
 }
 
-/// JSON variant of [`parse_point_arg`]: returns the rendered string (same as
-/// [`parse_point_arg`]) plus the Go-shaped `arg_value` JSON value. Buffer
-/// argtypes emit Go's `{"ptr","ptr_value"}` object (mirrors
-/// `ARG_BUFFER.ParseArg(..., true)`); scalars, pointers, strings, arrays and
-/// structs stay strings, exactly like Go's scalar `ParseJson` methods
-/// (`ARG_PTR.ParseJson` explicitly returns its `Parse()` string).
+/// JSON variant of [`parse_point_arg`] with color disabled.
+///
+/// Buffers use Go's `{"ptr","ptr_value"}` shape. FIX7 also maps selected
+/// struct/array callbacks to objects; Go currently leaves those as strings
+/// because their registrations set `ParseCB`, not `ParseImpl`.
 pub fn parse_point_arg_json(
     point_arg: &PointArg,
     ptr: u64,
     cur: &mut ArgsCursor<'_>,
     render_point: u32,
     dump_hex: bool,
+) -> Result<(String, serde_json::Value)> {
+    parse_point_arg_json_with_color(point_arg, ptr, cur, render_point, dump_hex, false)
+}
+
+/// Parse an argument's text and JSON value, coloring only text hex dumps.
+pub fn parse_point_arg_json_with_color(
+    point_arg: &PointArg,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+    render_point: u32,
+    dump_hex: bool,
+    color: bool,
 ) -> Result<(String, serde_json::Value)> {
     let at = try_get_arg_type(point_arg.type_index).ok_or_else(|| {
         anyhow!(
@@ -84,20 +95,18 @@ pub fn parse_point_arg_json(
         )
     })?;
     let parse_more = point_arg.point_type == EBPF_SYS_ALL || point_arg.point_type == render_point;
-    parse_value_json(&at, ptr, cur, parse_more, dump_hex)
+    parse_value_json(&at, ptr, cur, parse_more, dump_hex, color)
         .with_context(|| format!("argument {:?} (type {:?})", point_arg.name, at.name))
 }
 
-/// JSON variant of [`parse_value`]: returns the rendered string plus the Go
-/// `arg_value` JSON value. Only buffer argtypes produce objects in this pass;
-/// arrays match Go's `ARG_ARRAY.ParseJson` fallback (string) for arrays
-/// without a `ParseImpl`, and structs stay strings.
+/// JSON variant of [`parse_value`], including FIX7's callback object mapping.
 fn parse_value_json(
     at: &ArgType,
     ptr: u64,
     cur: &mut ArgsCursor<'_>,
     parse_more: bool,
     dump_hex: bool,
+    color: bool,
 ) -> Result<(String, serde_json::Value)> {
     match at.base_type {
         TYPE_INT | TYPE_INT8 | TYPE_INT16 | TYPE_INT32 | TYPE_INT64 | TYPE_UINT | TYPE_UINT8
@@ -107,7 +116,7 @@ fn parse_value_json(
         }
         // `ARG_PTR.ParseJson` returns the `Parse()` string.
         TYPE_POINTER => {
-            let text = parse_pointer(at, ptr, cur, parse_more, dump_hex)?;
+            let text = parse_pointer(at, ptr, cur, parse_more, dump_hex, color)?;
             Ok((text.clone(), serde_json::Value::String(text)))
         }
         TYPE_STRING => {
@@ -134,8 +143,8 @@ fn parse_value_json(
                 return Ok((text, json));
             }
             let (idx, len, payload) = cur.next_length_prefixed()?;
-            let text =
-                render::format_ptr(ptr) + &render::format_buffer(payload, dump_hex || at.dump_hex);
+            let text = render::format_ptr(ptr)
+                + &render::format_buffer_with_color(payload, dump_hex || at.dump_hex, color);
             let mut inner = serde_json::Map::new();
             inner.insert("save_index".to_string(), serde_json::json!(idx));
             inner.insert("save_len".to_string(), serde_json::json!(len));
@@ -149,17 +158,8 @@ fn parse_value_json(
             });
             Ok((text, json))
         }
-        // Go `ARG_ARRAY.ParseJson` falls back to `Parse()` (string) when
-        // `ParseImpl == nil`; numeric arrays here stay strings.
-        TYPE_ARRAY => {
-            let text = parse_array(at, ptr, cur, parse_more)?;
-            Ok((text.clone(), serde_json::Value::String(text)))
-        }
-        // Structs stay strings (see the fn-level comment).
-        TYPE_STRUCT => {
-            let text = parse_struct(at, ptr, cur, parse_more, dump_hex)?;
-            Ok((text.clone(), serde_json::Value::String(text)))
-        }
+        TYPE_ARRAY => parse_array(at, ptr, cur, parse_more),
+        TYPE_STRUCT => parse_struct_json(at, ptr, cur, parse_more, dump_hex, color),
         other => Err(anyhow!(
             "unknown argtype base_type {other} for type {:?}",
             at.name
@@ -175,12 +175,23 @@ pub fn parse_value(
     parse_more: bool,
     dump_hex: bool,
 ) -> Result<String> {
+    parse_value_with_color(at, ptr, cur, parse_more, dump_hex, false)
+}
+
+fn parse_value_with_color(
+    at: &ArgType,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+    parse_more: bool,
+    dump_hex: bool,
+    color: bool,
+) -> Result<String> {
     match at.base_type {
         TYPE_INT | TYPE_INT8 | TYPE_INT16 | TYPE_INT32 | TYPE_INT64 | TYPE_UINT | TYPE_UINT8
         | TYPE_UINT16 | TYPE_UINT32 | TYPE_UINT64 => {
             Ok(render::format_num(at.base_type, at.format_type, ptr))
         }
-        TYPE_POINTER => parse_pointer(at, ptr, cur, parse_more, dump_hex),
+        TYPE_POINTER => parse_pointer(at, ptr, cur, parse_more, dump_hex, color),
         TYPE_STRING => {
             if !parse_more {
                 return Ok(render::format_ptr(ptr));
@@ -198,10 +209,11 @@ pub fn parse_value(
                 return Ok(render::format_ptr(ptr));
             }
             let (_, _, payload) = cur.next_length_prefixed()?;
-            Ok(render::format_ptr(ptr) + &render::format_buffer(payload, dump_hex || at.dump_hex))
+            Ok(render::format_ptr(ptr)
+                + &render::format_buffer_with_color(payload, dump_hex || at.dump_hex, color))
         }
-        TYPE_ARRAY => parse_array(at, ptr, cur, parse_more),
-        TYPE_STRUCT => parse_struct(at, ptr, cur, parse_more, dump_hex),
+        TYPE_ARRAY => Ok(parse_array(at, ptr, cur, parse_more)?.0),
+        TYPE_STRUCT => parse_struct(at, ptr, cur, parse_more, dump_hex, color),
         other => Err(anyhow!(
             "unknown argtype base_type {other} for type {:?}",
             at.name
@@ -216,6 +228,7 @@ fn parse_pointer(
     cur: &mut ArgsCursor<'_>,
     parse_more: bool,
     dump_hex: bool,
+    color: bool,
 ) -> Result<String> {
     if !parse_more {
         return Ok(render::format_ptr(ptr));
@@ -233,12 +246,12 @@ fn parse_pointer(
         } else {
             0
         };
-        let inner = parse_value(&child, value, cur, parse_more, dump_hex)?;
+        let inner = parse_value_with_color(&child, value, cur, parse_more, dump_hex, color)?;
         Ok(format!("{}({inner})", render::format_ptr(ptr)))
     } else {
         // A pointer to a buffer/string/etc. reads its payload into the TLV
         // stream; the pointee type parses it with the pointer as `ptr`.
-        parse_value(&child, ptr, cur, parse_more, dump_hex)
+        parse_value_with_color(&child, ptr, cur, parse_more, dump_hex, color)
     }
 }
 
@@ -249,14 +262,37 @@ fn parse_array(
     ptr: u64,
     cur: &mut ArgsCursor<'_>,
     parse_more: bool,
-) -> Result<String> {
+) -> Result<(String, serde_json::Value)> {
+    // FIX7 maps Go's four parse_ARRAY cases to element objects; upstream
+    // registers only ParseCB, so its current ParseJson still returns text.
+    let element_map = at
+        .array_type_index
+        .and_then(try_get_arg_type)
+        .is_some_and(|elem| {
+            matches!(
+                elem.base_type,
+                TYPE_INT | TYPE_UINT | TYPE_INT32 | TYPE_UINT64
+            )
+        });
     if !parse_more {
-        return Ok(render::format_ptr(ptr));
+        let text = render::format_ptr(ptr);
+        let json = if element_map {
+            serde_json::json!({"ptr": text})
+        } else {
+            serde_json::Value::String(text.clone())
+        };
+        return Ok((text, json));
     }
     let (_, len) = cur.next_arg_str_header()?;
     // `GetStructLen()`: an empty payload means "nothing was read".
     if len == 0 {
-        return Ok(format!("{}[]", render::format_ptr(ptr)));
+        let text = format!("{}[]", render::format_ptr(ptr));
+        let json = if element_map {
+            serde_json::json!({"ptr": render::format_ptr(ptr)})
+        } else {
+            serde_json::Value::String(text.clone())
+        };
+        return Ok((text, json));
     }
     if at.size != 0 && len != at.size {
         bail!(
@@ -299,11 +335,18 @@ fn parse_array(
         };
         values.push(render::format_num(elem.base_type, elem.format_type, raw));
     }
-    Ok(format!(
-        "{}[{}]",
-        render::format_ptr(ptr),
-        values.join(", ")
-    ))
+    let text = format!("{}[{}]", render::format_ptr(ptr), values.join(", "));
+    let json = if element_map {
+        let elements: serde_json::Map<String, serde_json::Value> = values
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| (i.to_string(), serde_json::Value::String(value)))
+            .collect();
+        serde_json::json!({"ptr": render::format_ptr(ptr), "ptr_value": elements})
+    } else {
+        serde_json::Value::String(text.clone())
+    };
+    Ok((text, json))
 }
 
 fn is_numeric(base_type: u32) -> bool {
@@ -322,6 +365,36 @@ fn is_numeric(base_type: u32) -> bool {
     )
 }
 
+fn parse_struct_json(
+    at: &ArgType,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+    parse_more: bool,
+    dump_hex: bool,
+    color: bool,
+) -> Result<(String, serde_json::Value)> {
+    // FIX7's object mapping is limited to these callbacks, not every Go
+    // ParseCB registration (which still falls back to strings upstream).
+    if matches!(
+        at.name.as_str(),
+        "iovec" | "msghdr" | "string_array" | "dirent"
+    ) {
+        if !parse_more {
+            let text = render::format_ptr(ptr);
+            return Ok((text.clone(), serde_json::json!({"ptr": text})));
+        }
+        return match at.name.as_str() {
+            "iovec" => parse_iovec(ptr, cur),
+            "msghdr" => parse_msghdr(ptr, cur),
+            "string_array" => parse_string_array(ptr, cur),
+            "dirent" => parse_dirent_as_pollfd(at, ptr, cur),
+            _ => unreachable!("checked named callback"),
+        };
+    }
+    let text = parse_struct(at, ptr, cur, parse_more, dump_hex, color)?;
+    Ok((text.clone(), serde_json::Value::String(text)))
+}
+
 /// `ARG_STRUCT.ParseArg` (`argtype_base.go:661-700`) plus the custom
 /// `ParseCB` parsers for the multi-TLV struct types.
 fn parse_struct(
@@ -330,23 +403,24 @@ fn parse_struct(
     cur: &mut ArgsCursor<'_>,
     parse_more: bool,
     dump_hex: bool,
+    color: bool,
 ) -> Result<String> {
     if !parse_more {
         return Ok(render::format_ptr(ptr));
     }
     match at.name.as_str() {
         // `parse_IOVEC`: a count register then `count` x (iovec struct + payload).
-        "iovec" => parse_iovec(ptr, cur),
+        "iovec" => Ok(parse_iovec(ptr, cur)?.0),
         // `parse_MSGHDR`: msghdr struct, control buffer, then the iov array.
-        "msghdr" => parse_msghdr(ptr, cur),
+        "msghdr" => Ok(parse_msghdr(ptr, cur)?.0),
         // `parse_STRING_ARRAY`: (pointer, string) pairs until the magic marker.
-        "string_array" => parse_string_array(ptr, cur),
+        "string_array" => Ok(parse_string_array(ptr, cur)?.0),
         // Upstream `r_DIRENT()` wires `SetParseCB(parse_POLLFD)` — a real
         // upstream defect we reproduce (`argtype_complex.go:694-701`): a dirent
         // payload is formatted as if it were `struct pollfd`, reading only the
         // first 8 payload bytes and leaving the other 272 unconsumed. The
         // resulting desync of later arguments matches Go.
-        "dirent" => parse_dirent_as_pollfd(at, ptr, cur),
+        "dirent" => Ok(parse_dirent_as_pollfd(at, ptr, cur)?.0),
         _ => {
             let Some(payload) = read_struct_payload(at, cur)? else {
                 return Ok(render::format_ptr(ptr));
@@ -362,7 +436,7 @@ fn parse_struct(
                 None => Ok(format!(
                     "{}{}",
                     render::format_ptr(ptr),
-                    render::format_buffer(payload, dump_hex || at.dump_hex)
+                    render::format_buffer_with_color(payload, dump_hex || at.dump_hex, color)
                 )),
             }
         }
@@ -389,10 +463,15 @@ fn read_struct_payload<'a>(at: &ArgType, cur: &mut ArgsCursor<'a>) -> Result<Opt
 
 /// `parse_DIREnt` as wired upstream: read `Arg_struct` (index+len), then
 /// `binary.Read` of a `Pollfd` (8 bytes) and format it as pollfd.
-fn parse_dirent_as_pollfd(at: &ArgType, ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
+fn parse_dirent_as_pollfd(
+    at: &ArgType,
+    ptr: u64,
+    cur: &mut ArgsCursor<'_>,
+) -> Result<(String, serde_json::Value)> {
     let (_, len) = cur.next_arg_str_header()?;
     if len == 0 {
-        return Ok(render::format_ptr(ptr));
+        let text = render::format_ptr(ptr);
+        return Ok((text.clone(), serde_json::json!({"ptr": text})));
     }
     if at.size != 0 && len != at.size {
         bail!(
@@ -403,17 +482,26 @@ fn parse_dirent_as_pollfd(at: &ArgType, ptr: u64, cur: &mut ArgsCursor<'_>) -> R
     let pollfd = cur.next_bytes(8)?;
     let text = format_struct("pollfd", pollfd)
         .ok_or_else(|| anyhow!("failed to format dirent-as-pollfd payload"))?;
-    Ok(render::format_ptr(ptr) + &text)
+    let json = serde_json::json!({
+        "ptr": render::format_ptr(ptr),
+        "ptr_value": {
+            "fd": i32::from_le_bytes(pollfd[0..4].try_into().expect("4 bytes")),
+            "events": u16::from_le_bytes(pollfd[4..6].try_into().expect("2 bytes")),
+            "revents": u16::from_le_bytes(pollfd[6..8].try_into().expect("2 bytes")),
+        },
+    });
+    Ok((render::format_ptr(ptr) + &text, json))
 }
 
 /// `parse_IOVEC` (`argtype_complex.go:703-734`).
-fn parse_iovec(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
+fn parse_iovec(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<(String, serde_json::Value)> {
     // Arg_reg is `[u8 index][u64 value]`; `next_raw_borrow` asks for the 8
     // payload bytes after the index (same convention as `event::render`).
     let (_, raw) = cur.next_raw_borrow(8)?;
     let iovcnt = u64::from_le_bytes(raw.try_into().expect("Arg_reg value is 8 bytes"));
     let read_count = (iovcnt as usize).min(MAX_IOV_COUNT as usize);
     let mut parts = Vec::with_capacity(read_count);
+    let mut elements = serde_json::Map::new();
     for i in 0..read_count {
         // `Arg_Iovec_Fix`: [idx][len][base u64][buflen u64]; Go's binary.Read
         // consumes 16 payload bytes regardless of the declared len.
@@ -423,20 +511,26 @@ fn parse_iovec(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
         let base = u64::from_le_bytes(fix[0..8].try_into().expect("8 bytes"));
         let buflen = u64::from_le_bytes(fix[8..16].try_into().expect("8 bytes"));
         let (_, _, payload) = cur.next_length_prefixed()?;
+        let buffer = pretty_byte_slice(payload);
         parts.push(format!(
-            "iov_{i}=(base=0x{base:x}({}), buflen=0x{buflen:x})",
-            pretty_byte_slice(payload)
+            "iov_{i}=(base=0x{base:x}({buffer}), buflen=0x{buflen:x})"
         ));
+        elements.insert(
+            format!("iov_{i}"),
+            serde_json::json!({
+                "base": render::format_ptr(base),
+                "buflen": render::format_ptr(buflen),
+                "buffer": buffer,
+            }),
+        );
     }
-    Ok(format!(
-        "{}(\n\t{}\n)",
-        render::format_ptr(ptr),
-        parts.join("\n\t")
-    ))
+    let text = format!("{}(\n\t{}\n)", render::format_ptr(ptr), parts.join("\n\t"));
+    let json = serde_json::json!({"ptr": render::format_ptr(ptr), "ptr_value": elements});
+    Ok((text, json))
 }
 
-/// `parse_MSGHDR` (`argtype_complex.go:777-834`).
-fn parse_msghdr(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
+/// `parse_MSGHDR` (`argtype_complex.go:785-832`).
+fn parse_msghdr(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<(String, serde_json::Value)> {
     // `Arg_Msghdr` = index + len + `syscall.Msghdr` (56 bytes); the struct read
     // is unconditional in Go, with the length only validated separately.
     let (_, _len) = cur.next_arg_str_header()?;
@@ -450,10 +544,11 @@ fn parse_msghdr(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
     let flags = i32::from_le_bytes(raw[48..52].try_into().expect("4 bytes"));
 
     // Control buffer: `Arg_buffer` (index + len + payload).
-    let (_, _, control_payload) = cur.next_length_prefixed()?;
+    let (control_idx, control_len, control_payload) = cur.next_length_prefixed()?;
 
     let iov_count = (iovlen as usize).min(MAX_IOV_COUNT as usize);
     let mut iov_parts = Vec::with_capacity(iov_count);
+    let mut iov_elements = serde_json::Map::new();
     for i in 0..iov_count {
         // Header consumed, values unused (mirrors Go's binary.Read).
         let (_index, _len) = cur.next_arg_str_header()?;
@@ -461,10 +556,18 @@ fn parse_msghdr(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
         let base = u64::from_le_bytes(fix[0..8].try_into().expect("8 bytes"));
         let buflen = u64::from_le_bytes(fix[8..16].try_into().expect("8 bytes"));
         let (_, _, payload) = cur.next_length_prefixed()?;
+        let buffer = pretty_byte_slice(payload);
         iov_parts.push(format!(
-            "iov_{i}=(base=0x{base:x}({}), buflen=0x{buflen:x})",
-            pretty_byte_slice(payload)
+            "iov_{i}=(base=0x{base:x}({buffer}), buflen=0x{buflen:x})"
         ));
+        iov_elements.insert(
+            format!("iov_{i}"),
+            serde_json::json!({
+                "base": render::format_ptr(base),
+                "buflen": render::format_ptr(buflen),
+                "buffer": buffer,
+            }),
+        );
     }
     let iov_fmt = format!("(\n\t{}\n)", iov_parts.join(", \n\t"));
     let control_fmt = format!("({})", pretty_byte_slice(control_payload));
@@ -480,16 +583,33 @@ fn parse_msghdr(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
         format!("controllen=0x{controllen:x}"),
         format!("flags=0x{}", hex_i64(flags as i64)),
     ];
-    Ok(format!(
-        "{}({})",
-        render::format_ptr(ptr),
-        fields.join(", ")
-    ))
+    let text = format!("{}({})", render::format_ptr(ptr), fields.join(", "));
+    let json = serde_json::json!({
+        "ptr": render::format_ptr(ptr),
+        "ptr_value": {
+            "name": render::format_ptr(name),
+            "namelen": format!("0x{namelen:x}"),
+            "iov": {"ptr": render::format_ptr(iov), "ptr_value": iov_elements},
+            "iovlen": render::format_ptr(iovlen),
+            "control": {
+                "ptr": render::format_ptr(control),
+                "ptr_value": {
+                    "save_index": control_idx,
+                    "save_len": control_len,
+                    "buffer": pretty_byte_slice(control_payload),
+                },
+            },
+            "controllen": render::format_ptr(controllen),
+            "flags": format!("0x{}", hex_i64(i64::from(flags))),
+        },
+    });
+    Ok((text, json))
 }
 
 /// `parse_STRING_ARRAY` (`argtype_complex.go:110-138`).
-fn parse_string_array(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
+fn parse_string_array(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<(String, serde_json::Value)> {
     let mut results = Vec::new();
+    let mut elements = serde_json::Map::new();
     for _ in 0..MAX_LOOP_COUNT {
         let (_, raw) = cur.next_raw_borrow(8)?;
         let addr = u64::from_le_bytes(raw.try_into().expect("Arg_reg value is 8 bytes"));
@@ -501,13 +621,23 @@ fn parse_string_array(ptr: u64, cur: &mut ArgsCursor<'_>) -> Result<String> {
         if addr == 0 {
             break;
         }
-        results.push(format!("0x{addr:x}({})", render::b2s_trim(payload)));
+        let value = render::b2s_trim(payload);
+        elements.insert(
+            results.len().to_string(),
+            serde_json::json!({
+                "ptr": render::format_ptr(addr),
+                "ptr_value": value,
+            }),
+        );
+        results.push(format!("0x{addr:x}({value})"));
     }
-    Ok(format!(
+    let text = format!(
         "{}[\n\t{}\n]",
         render::format_ptr(ptr),
         results.join(",\n\t")
-    ))
+    );
+    let json = serde_json::json!({"ptr": render::format_ptr(ptr), "ptr_value": elements});
+    Ok((text, json))
 }
 
 #[cfg(test)]
@@ -664,6 +794,153 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "0x30[7, -1]");
+    }
+
+    #[test]
+    fn callback_json_preserves_fields_and_tlv_boundaries() {
+        let mut fix = Vec::from(0x1000u64.to_le_bytes());
+        fix.extend_from_slice(&4u64.to_le_bytes());
+        let mut iov = prefixed(2, &fix);
+        iov.extend_from_slice(&prefixed(3, b"hi\x00x"));
+        let mut iovec = reg(1, 1);
+        iovec.extend_from_slice(&iov);
+
+        let mut raw = [0u8; SIZEOF_MSGHDR as usize];
+        raw[0..8].copy_from_slice(&0x2000u64.to_le_bytes());
+        raw[8..12].copy_from_slice(&4u32.to_le_bytes());
+        raw[16..24].copy_from_slice(&0x3000u64.to_le_bytes());
+        raw[24..32].copy_from_slice(&1u64.to_le_bytes());
+        raw[32..40].copy_from_slice(&0x4000u64.to_le_bytes());
+        raw[40..48].copy_from_slice(&2u64.to_le_bytes());
+        raw[48..52].copy_from_slice(&(-1i32).to_le_bytes());
+        let mut msghdr = prefixed(1, &raw);
+        msghdr.extend_from_slice(&prefixed(4, b"c\x00"));
+        msghdr.extend_from_slice(&iov);
+
+        let mut strings = reg(1, 0x1000);
+        strings.extend_from_slice(&prefixed(2, b"sh\0"));
+        strings.extend_from_slice(&reg(3, 0x2000));
+        strings.push(4);
+        strings.extend_from_slice(&STRARR_MAGIC_LEN.to_le_bytes());
+
+        let mut pollfd = [0xa5; SIZEOF_DIRENT as usize];
+        pollfd[0..4].copy_from_slice(&(-1i32).to_le_bytes());
+        pollfd[4..6].copy_from_slice(&u16::MAX.to_le_bytes());
+        pollfd[6..8].copy_from_slice(&2u16.to_le_bytes());
+        let dirent = prefixed(1, &pollfd);
+
+        for (name, mut tlvs, expected, unread) in [
+            (
+                "iovec",
+                iovec,
+                r#"{"ptr":"0x20","ptr_value":{"iov_0":{"base":"0x1000","buflen":"0x4","buffer":"hi\\x00x"}}}"#,
+                0,
+            ),
+            (
+                "msghdr",
+                msghdr,
+                r#"{"ptr":"0x20","ptr_value":{"name":"0x2000","namelen":"0x4","iov":{"ptr":"0x3000","ptr_value":{"iov_0":{"base":"0x1000","buflen":"0x4","buffer":"hi\\x00x"}}},"iovlen":"0x1","control":{"ptr":"0x4000","ptr_value":{"save_index":4,"save_len":2,"buffer":"c\\x00"}},"controllen":"0x2","flags":"0x-1"}}"#,
+                0,
+            ),
+            (
+                "string_array",
+                strings,
+                r#"{"ptr":"0x20","ptr_value":{"0":{"ptr":"0x1000","ptr_value":"sh"}}}"#,
+                0,
+            ),
+            (
+                "dirent",
+                dirent,
+                r#"{"ptr":"0x20","ptr_value":{"fd":-1,"events":65535,"revents":2}}"#,
+                272,
+            ),
+        ] {
+            let pa = point_arg(name, "");
+            let mut truncated = ArgsCursor::new(&tlvs[..6]);
+            assert!(
+                parse_point_arg_json(&pa, 0x20, &mut truncated, EBPF_SYS_ENTER, false).is_err(),
+                "{name}"
+            );
+            tlvs.extend_from_slice(&reg(9, 0xfeed));
+            let mut cur = ArgsCursor::new(&tlvs);
+            let (text, json) =
+                parse_point_arg_json(&pa, 0x20, &mut cur, EBPF_SYS_ENTER, false).unwrap();
+            assert_eq!(json.to_string(), expected, "{name}");
+            let mut text_cur = ArgsCursor::new(&tlvs);
+            assert_eq!(
+                parse_point_arg(&pa, 0x20, &mut text_cur, EBPF_SYS_ENTER, false).unwrap(),
+                text,
+                "{name}"
+            );
+            for cursor in [&mut cur, &mut text_cur] {
+                assert_eq!(cursor.next_bytes(unread).unwrap(), vec![0xa5; unread]);
+                assert_eq!(
+                    cursor.next_raw_borrow(8).unwrap(),
+                    (9, 0xfeedu64.to_le_bytes().as_slice())
+                );
+            }
+            let mut cur = ArgsCursor::new(&tlvs);
+            let (text, json) =
+                parse_point_arg_json(&pa, 0x20, &mut cur, EBPF_SYS_EXIT, false).unwrap();
+            assert_eq!(text, "0x20");
+            assert_eq!(json.to_string(), r#"{"ptr":"0x20"}"#);
+            assert_eq!(cur.next_bytes(tlvs.len()).unwrap(), tlvs, "{name}");
+        }
+    }
+
+    #[test]
+    fn array_json_maps_only_go_callback_element_types() {
+        crate::argtype::init_argtypes();
+        for (base, payload, value) in [
+            (INT, 7u32.to_le_bytes().to_vec(), "7"),
+            (UINT, u32::MAX.to_le_bytes().to_vec(), "4294967295"),
+            (INT32, (-1i32).to_le_bytes().to_vec(), "-1"),
+            (
+                UINT64,
+                u64::MAX.to_le_bytes().to_vec(),
+                "18446744073709551615",
+            ),
+        ] {
+            let at = crate::argtype::get_arg_type(crate::argtype::r_num_array_fmt(base, 1, "num"));
+            let mut tlvs = prefixed(1, &payload);
+            let mut truncated = ArgsCursor::new(&tlvs[..tlvs.len() - 1]);
+            assert!(parse_value_json(&at, 0x30, &mut truncated, true, false, false).is_err());
+            tlvs.extend_from_slice(&reg(9, 0xfeed));
+            let mut cur = ArgsCursor::new(&tlvs);
+            let (text, json) = parse_value_json(&at, 0x30, &mut cur, true, false, false).unwrap();
+            assert_eq!(text, format!("0x30[{value}]"));
+            assert_eq!(
+                json,
+                serde_json::json!({"ptr":"0x30", "ptr_value":{"0":value}})
+            );
+            assert_eq!(cur.next_raw_borrow(8).unwrap().0, 9);
+            for parse_more in [true, false] {
+                let empty = prefixed(1, &[]);
+                let mut cur = ArgsCursor::new(&empty);
+                let (_, json) =
+                    parse_value_json(&at, 0x30, &mut cur, parse_more, false, false).unwrap();
+                assert_eq!(json.to_string(), r#"{"ptr":"0x30"}"#);
+                if !parse_more {
+                    assert_eq!(cur.next_arg_str_header().unwrap(), (1, 0));
+                }
+            }
+        }
+        let at = crate::argtype::get_arg_type(crate::argtype::r_num_array_fmt(UINT16, 1, "num"));
+        let tlvs = prefixed(1, &7u16.to_le_bytes());
+        let mut cur = ArgsCursor::new(&tlvs);
+        let (text, json) = parse_value_json(&at, 0x30, &mut cur, true, false, false).unwrap();
+        assert_eq!(json, serde_json::Value::String(text));
+        let at = crate::argtype::get_arg_type_by_name("iovec_x2");
+        let tlvs = prefixed(1, b"hi");
+        let mut cur = ArgsCursor::new(&tlvs);
+        let (text, json) = parse_value_json(&at, 0x20, &mut cur, true, false, false).unwrap();
+        assert_eq!(text, "0x20(hi)");
+        assert_eq!(json, serde_json::Value::String(text));
+        let pa = point_arg("dirent", "");
+        let tlvs = prefixed(1, &[]);
+        let mut cur = ArgsCursor::new(&tlvs);
+        let (_, json) = parse_point_arg_json(&pa, 0x20, &mut cur, EBPF_SYS_ENTER, false).unwrap();
+        assert_eq!(json.to_string(), r#"{"ptr":"0x20"}"#);
     }
 
     #[test]

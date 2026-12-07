@@ -50,7 +50,7 @@ impl TargetConfig {
             crate::config::global::parse_name_groups(&global.name);
         let pid_list = crate::config::global::parse_id_list("PidWhitelist", &global.pid)?;
         Ok(TargetConfig {
-            name: package_names.first().cloned().unwrap_or_default(),
+            name: package_names.last().cloned().unwrap_or_default(),
             pid: pid_list.first().copied().unwrap_or(0) as u64,
             trace_uid_group,
             ..Default::default()
@@ -95,6 +95,20 @@ mod tests {
         let target = TargetConfig::from_globals(&global).unwrap();
         assert_eq!(target.trace_uid_group, TraceGroup::Root as u32);
         assert_eq!(target.name, "com.example.app");
+    }
+
+    #[test]
+    fn last_package_name_wins_with_groups() {
+        let global = GlobalConfig {
+            name: "com.example.first,root,com.example.last,system".to_string(),
+            ..Default::default()
+        };
+        let target = TargetConfig::from_globals(&global).unwrap();
+        assert_eq!(target.name, "com.example.last");
+        assert_eq!(
+            target.trace_uid_group,
+            TraceGroup::Root as u32 | TraceGroup::System as u32
+        );
     }
 
     /// `-p 0` is a real whitelist entry under dev semantics (trace pid 0, i.e.

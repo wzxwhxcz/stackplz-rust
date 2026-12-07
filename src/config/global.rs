@@ -62,9 +62,8 @@ pub struct GlobalConfig {
     // names) and carried to the render layer as `RenderOptions` below.
     // Fidelity notes live on `RenderOptions`: --regs has no render effect
     // (no register buffer in the decoded events), --showpc only feeds the
-    // native unwinder (no production caller), --color's argtype hex-dump
-    // coloring is not threaded yet, and --dumpret is a setup-time action,
-    // not a render mode.
+    // native unwinder (no production caller), --color colors argtype hex
+    // dumps, and --dumpret is a setup-time action, not a render mode.
     pub show_time: bool,
     pub show_uid: bool,
     pub show_regs: bool,
@@ -108,11 +107,9 @@ pub struct GlobalConfig {
 ///   `UnwindOption.ShowPC` (`event_context.go:284`) for the native
 ///   unwinder, which has no production caller here; the text render always
 ///   shows PC.
-/// - `color`: accepted, NOT YET applied. Go's `--color` only swaps
-///   `HexDumpPure` for `HexDumpGreen` inside the argtype layer
-///   (`argtype/config_struct.go:104-114`); threading it through
-///   `parse_point_arg` is outside this round's file scope. The flag is
-///   carried so that follow-up needs no CLI re-plumbing.
+/// - `color`: swaps `HexDumpPure` for `HexDumpGreen` in buffer rendering,
+///   matching Go (`argtype/config_struct.go:104-115`). Empty buffers and
+///   non-hex output stay uncolored.
 /// - `reg_name`: implemented for the registers the decoded event carries
 ///   (`lr`, `sp`, `pc`); `x0`–`x29` need the same register buffer as
 ///   `--regs` and are skipped with the limitation documented at the call

@@ -10,7 +10,7 @@
 //! is why the per-type quirks are preserved (see [`format_num`]).
 
 use super::consts::*;
-use crate::util::hexdump::{hex_dump_pure, pretty_byte_slice};
+use crate::util::hexdump::{hex_dump_green, hex_dump_pure, pretty_byte_slice};
 
 /// `util.B2STrim` (`user/util/helper.go:261`): trim NUL bytes from both ends,
 /// then whitespace from both ends. Go's `string([]byte)` keeps invalid UTF-8
@@ -63,14 +63,25 @@ pub fn utf16le_to_utf8(bytes: &[u8]) -> String {
 /// Format a buffer payload: `(<printable-with-\xNN-escapes>)`, or the hex dump
 /// form `(\n<offset/hex/ascii dump>\n)` when `dump_hex` is set.
 ///
-/// Mirrors `Arg_buffer.Format()` / `Arg_buffer.HexFormat()`.
+/// Mirrors `Arg_buffer.Format()` / `Arg_buffer.HexFormat()` without color.
 pub fn format_buffer(payload: &[u8], dump_hex: bool) -> String {
+    format_buffer_with_color(payload, dump_hex, false)
+}
+
+/// Format a buffer like [`format_buffer`], using Go's `HexDumpGreen` when
+/// `dump_hex` and `color` are both set. Empty and plain buffers stay uncolored.
+pub fn format_buffer_with_color(payload: &[u8], dump_hex: bool, color: bool) -> String {
     if dump_hex {
         if payload.is_empty() {
-            // Upstream keeps the empty-buffer case as `()` even with --dumphex.
+            // Upstream keeps the empty-buffer case as `()` even with --color.
             "()".to_string()
         } else {
-            format!("(\n{})", hex_dump_pure(payload))
+            let dump = if color {
+                hex_dump_green(payload)
+            } else {
+                hex_dump_pure(payload)
+            };
+            format!("(\n{dump})")
         }
     } else {
         format!("({})", pretty_byte_slice(payload))
@@ -289,6 +300,24 @@ mod tests {
             "(\n0000  68 65 6C 6C 6F                                   |hello           |\n)"
         );
         assert_eq!(format_buffer(b"", true), "()");
+    }
+
+    #[test]
+    fn buffer_color_matches_go_hex_format() {
+        assert_eq!(
+            format_buffer_with_color(b"hello", true, true),
+            "(\n\x1b[32m0000  68 65 6C 6C 6F                                   |hello           |\n\x1b[0m)"
+        );
+        assert_eq!(
+            format_buffer_with_color(b"hello", true, false),
+            format_buffer(b"hello", true)
+        );
+        assert_eq!(
+            format_buffer_with_color(b"a\x00b", false, true),
+            "(a\\x00b)"
+        );
+        assert_eq!(format_buffer_with_color(b"", true, true), "()");
+        assert_eq!(format_buffer_with_color(b"", false, true), "()");
     }
 
     #[test]
